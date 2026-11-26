@@ -8,8 +8,11 @@ Sources (written by `make hls` in kernels/<name>/ into build/kernels/<name>/):
   work.out/report/<task>_csynth.xml    per task: latency (cycles), est. clock
   work.out/report/<task>_Pipeline_*    per pipelined loop: achieved II, trip
                                        count, depth
-Latency of runtime-sized loops uses the LOOP_TRIPCOUNT values in the kernel
-sources (representative GPT-2 shapes, listed in TRIPCOUNT_NOTE below).
+Latency of runtime-sized loops: HLS reports a best, average and worst case from
+the LOOP_TRIPCOUNT min / avg / max values in the kernel sources. The main
+latency column is the average case (the representative GPT-2 call listed in
+TRIPCOUNT_NOTE: a decode call for GEMV and attention); the worst case (the
+largest legal call, e.g. 1024 prefill tokens) is reported separately.
 """
 import csv
 import glob
@@ -19,13 +22,14 @@ import xml.etree.ElementTree as ET
 import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KERNELS = ["gemv", "layernorm", "gelu", "residual", "attention", "lm_head"]
+KERNELS = ["gemv", "layernorm", "gelu", "residual", "attention", "lm_head", "spatial"]
 TRIPCOUNT_NOTE = {
-    "gemv": "C=768, OC=3072 (MLP fc layer)",
+    "gemv": "MLP fc layer, 768 -> 3072",
     "layernorm": "1 row, C=768",
     "gelu": "3072 elements",
     "residual": "768 elements",
     "attention": "pos=1023 (full context), per layer",
+    "spatial": "one decode token at pos=1023 (all 12 layers + LM head), per task; see note",
     "lm_head": "V=50304 padded rows, C=768 (compile-time)",
 }
 AVAIL = {"LUT": 1303680, "FF": 2607360, "DSP": 9024, "BRAM_18K": 4032, "URAM": 960}
@@ -43,7 +47,8 @@ def task_xml(rep_dir, task):
         return None
     r = ET.parse(p).getroot()
     return dict(
-        latency=txt(r, "PerformanceEstimates/SummaryOfOverallLatency/Worst-caseLatency"),
+        latency=txt(r, "PerformanceEstimates/SummaryOfOverallLatency/Average-caseLatency"),
+        latency_worst=txt(r, "PerformanceEstimates/SummaryOfOverallLatency/Worst-caseLatency"),
         clock=txt(r, "PerformanceEstimates/SummaryOfTimingAnalysis/EstimatedClockPeriod"),
     )
 
@@ -83,30 +88,33 @@ def main():
               "(no place-and-route). Kernel latency estimate = slowest task, because TAPA tasks "
               "run concurrently (dataflow).\n")
     md.append("| kernel | trip-count assumption | est. latency (cycles) | est. latency @300 MHz | "
-              "worst pipelined-loop II | est. clock (ns) | est. Fmax (MHz) | LUT | FF | DSP | "
-              "BRAM_18K | URAM |")
-    md.append("|---" * 12 + "|")
+              "worst case (cycles) | worst pipelined-loop II | est. clock (ns) | est. Fmax (MHz) | "
+              "LUT | FF | DSP | BRAM_18K | URAM |")
+    md.append("|---" * 13 + "|")
     loop_md = ["\n## Pipelined loops (achieved II)\n",
                "| kernel | task | loop | II | trip count | depth |", "|---|---|---|---|---|---|"]
     for k in KERNELS:
         wd = os.path.join(ROOT, "build", "kernels", k, "work.out")
         ry = os.path.join(wd, "report.yaml")
         if not os.path.exists(ry):
-            md.append(f"| {k} | not synthesized | | | | | | | | | | |")
+            md.append(f"| {k} | not synthesized | | | | | | | | | | | |")
             continue
         y = yaml.safe_load(open(ry))
         clk = float(y["performance"]["clock_period"])
         tot = y["area"]["total"]
         rep_dir = os.path.join(wd, "report")
-        lat_max, ii_max = 0, 1
+        lat_max, worst_max, ii_max = 0, 0, 1
         for task, info in sorted(y["area"]["breakdown"].items()):
             tx = task_xml(rep_dir, task) or {}
             a = info["area"]["total"]
             lat = tx.get("latency", "")
             if lat.isdigit():
                 lat_max = max(lat_max, int(lat))
+            if tx.get("latency_worst", "").isdigit():
+                worst_max = max(worst_max, int(tx["latency_worst"]))
             rows.append(dict(kernel=k, level="task", name=task, count=info["count"],
-                             latency_cycles=lat, ii="", trip_count="",
+                             latency_cycles=lat, latency_worst_cycles=tx.get("latency_worst", ""),
+                             ii="", trip_count="",
                              est_clock_ns=tx.get("clock", ""),
                              **{r: a.get(r, 0) for r in RES}))
             for lp in loops(rep_dir, task):
@@ -118,17 +126,19 @@ def main():
                 if lp["ii"].isdigit():
                     ii_max = max(ii_max, int(lp["ii"]))
         rows.append(dict(kernel=k, level="kernel", name=y["name"], count=1,
-                         latency_cycles=lat_max, ii=ii_max, trip_count=TRIPCOUNT_NOTE[k],
+                         latency_cycles=lat_max, latency_worst_cycles=worst_max, ii=ii_max,
+                         trip_count=TRIPCOUNT_NOTE[k],
                          est_clock_ns=clk, **{r: tot.get(r, 0) for r in RES}))
         util = lambda r: f"{tot.get(r, 0)} ({100 * tot.get(r, 0) / AVAIL[r]:.1f}%)"
         md.append(f"| {k} | {TRIPCOUNT_NOTE[k]} | {lat_max} | {lat_max * 3.33e-3:.1f} us | "
-                  f"{ii_max} | {clk:.3f} | {1000 / clk:.0f} | " +
+                  f"{worst_max} | {ii_max} | {clk:.3f} | {1000 / clk:.0f} | " +
                   " | ".join(util(r) for r in RES) + " |")
     md.append("\nUtilization in parentheses is relative to the full XCU55C "
               f"({', '.join(f'{r} {v}' for r, v in AVAIL.items())}); the shell/platform region "
               "is not subtracted.\n")
     md += loop_md
-    cols = ["kernel", "level", "name", "count", "latency_cycles", "ii", "trip_count",
+    cols = ["kernel", "level", "name", "count", "latency_cycles", "latency_worst_cycles", "ii",
+            "trip_count",
             "est_clock_ns"] + RES
     with open(os.path.join(ROOT, "results", "synthesis.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
