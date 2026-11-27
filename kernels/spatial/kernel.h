@@ -5,7 +5,7 @@
 //
 // TAPA dataflow:
 //   w[p] --WReader[p]--> PE[p] --> Collect --> Ctrl <--> Io (input x, per-layer params, result)
-//        24 weight ports  24 PEs     row order   |  ^
+//        24 weight ports  (8K-word URAM FIFO)  row order   |  ^
 //                                                v  |   LayerNorm, bias, GELU, residual and
 //                                    AttnKv --> 12 x AttnHead --> AttnOut     argmax inline in Ctrl
 //                     K cache (3 ports), V cache (3 ports)
@@ -13,8 +13,8 @@
 // * GEMV engine: 24 PEs, one per weight port. It runs the 49 matrix-vector
 //   products of a token in a fixed order (per layer: QKV, attention
 //   projection, FC, FC projection; then the LM head), so the weight readers
-//   stream continuously and never wait for data: their FIFOs fill ahead while
-//   the other units work. Each PE does 16 multiply-adds per cycle on 16
+//   never wait for data: an 8,192-word (512 KB) URAM FIFO per port lets them
+//   keep reading HBM while the PEs wait on attention. Each PE does 16 multiply-adds per cycle on 16
 //   interleaved rows (II = 1), as in the temporal GEMV kernel.
 // * Ctrl holds the residual stream x on chip and applies LayerNorm, bias,
 //   GELU and the residual adds as vectors flow between the GEMV engine and
@@ -35,12 +35,24 @@
 
 #include "../common/kernel_common.h"
 
+// Test-only switches for RTL co-simulation of a reduced model (a whole token
+// takes about a day of RTL simulation): SPATIAL_LAYERS layers, LM head on/off.
+// The normal build is the full model; the host blobs keep the 12-layer layout.
+#ifndef SPATIAL_LAYERS
+#define SPATIAL_LAYERS 12
+#endif
+#ifndef SPATIAL_LM_HEAD
+#define SPATIAL_LM_HEAD 1
+#endif
+constexpr int kSpL = SPATIAL_LAYERS;     // layers computed per token
+constexpr bool kSpLm = SPATIAL_LM_HEAD;  // LM head + argmax
+
 constexpr int kSpPorts = 24;                      // weight ports = GEMV PEs
 constexpr int kSpRows = 16;                       // interleaved rows per PE
 constexpr int kSpRowBlock = kSpPorts * kSpRows;   // 384: every OC is a multiple
 constexpr int kKvGroups = 3;                      // K (and V) cache ports
 constexpr int kGroupWords = kCWords / kKvGroups;  // 16 words = 4 heads per port
-constexpr int kMats = 4 * kKL + 1;                // matrices per token (49)
+constexpr int kMats = 4 * kSpL + (kSpLm ? 1 : 0);  // matrices per token (49)
 
 // io blob offsets (in 512-bit words)
 constexpr int kIoLayerWords = 2 * kCWords + 3 * kCWords + kCWords + 2 * kCWords +
@@ -51,16 +63,20 @@ constexpr int kIoWords = kIoResult + 1;
 constexpr int kDbgWords = (kKL + 1) * kCWords;
 
 // Shape of matrix m of a token: C (input width) and OC (output rows).
-inline int mat_c(int m) { return (m < 4 * kKL && m % 4 == 3) ? kKC4 : kKC; }
+inline int mat_c(int m) { return (m < 4 * kSpL && m % 4 == 3) ? kKC4 : kKC; }
 inline int mat_oc(int m) {
-  if (m == 4 * kKL) return kKVp;  // LM head (wte, padded vocabulary)
+  if (m == 4 * kSpL) return kKVp;  // LM head (wte, padded vocabulary)
   const int k = m % 4;
   return k == 0 ? 3 * kKC : k == 2 ? kKC4 : kKC;
 }
 // Weight words per port for a whole token.
 constexpr long kSpWordsPerPort =
-    (long)kKL * (3L * kKC * kKC + kKC * kKC + 2L * kKC4 * kKC) / 16 / kSpPorts +
-    (long)kKVp * kKC / 16 / kSpPorts;
+    (long)kSpL * (3L * kKC * kKC + kKC * kKC + 2L * kKC4 * kKC) / 16 / kSpPorts +
+    (kSpLm ? (long)kKVp * kKC / 16 / kSpPorts : 0L);
+
+// Weight prefetch per port: depth of the reader -> PE stream. TAPA implements
+// FIFOs of >= 4,096 words of >= 36 bits in URAM (16 URAMs per port here).
+constexpr int kSpPrefetch = 8192;
 
 void SpatialDecode(tapa::mmaps<float_v16, kSpPorts> w, tapa::mmap<float_v16> kc0,
                    tapa::mmap<float_v16> kc1, tapa::mmap<float_v16> kc2,

@@ -14,9 +14,13 @@ constexpr int kTcRowsAvg = (kKC4 / kSpRowBlock) * kCWords * kSpRows;  // FC laye
 // consumes them, then writes the result word {token ID, logit}.
 void SpIo(tapa::mmap<float_v16> io, tapa::ostream<float_v16>& in_s,
           tapa::istream<float_v16>& res_s) {
-  for (int i = 0; i < kIoResult; ++i) {
+  for (int i = 0; i < kCWords + kSpL * kIoLayerWords; ++i) {
 #pragma HLS PIPELINE II=1
     in_s.write(io[i]);
+  }
+  for (int i = 0; i < 2 * kCWords; ++i) {  // ln_f (after all 12 layers in the blob)
+#pragma HLS PIPELINE II=1
+    in_s.write(io[kIoLnf + i]);
   }
   io[kIoResult] = res_s.read();
 }
@@ -193,7 +197,7 @@ void SpCtrl(tapa::istream<float_v16>& in_s, tapa::ostream<float_v16>& res_s,
   float_v16 x[kCWords], xn[kCWords], g[kCWords], b[kCWords], vec[kMaxCWords],
       bias[kMaxCWords];
   read_words(in_s, x, kCWords);
-  for (int l = 0; l < kKL; ++l) {
+  for (int l = 0; l < kSpL; ++l) {
     // ln1 -> QKV -> attention
     read_words(in_s, g, kCWords);
     read_words(in_s, b, kCWords);
@@ -236,15 +240,19 @@ void SpCtrl(tapa::istream<float_v16>& in_s, tapa::ostream<float_v16>& res_s,
 #pragma HLS PIPELINE II=1
     dbg[kKL * kCWords + i] = vec[i];
   }
-  bcast(x_s, vec, kCWords);
-  float best = -INFINITY;
-  int best_i = 0;
-  for (int i = 0; i < kKVp; ++i) {
+  float best = 0.0f;
+  int best_i = -1;  // no LM head (test build): token -1
+  if (kSpLm) {
+    bcast(x_s, vec, kCWords);
+    best = -INFINITY;
+    best_i = 0;
+    for (int i = 0; i < kKVp; ++i) {
 #pragma HLS PIPELINE II=1
-    const float v = yo_s.read();
-    if (i < kKV && v > best) {
-      best = v;
-      best_i = i;
+      const float v = yo_s.read();
+      if (i < kKV && v > best) {
+        best = v;
+        best_i = i;
+      }
     }
   }
   float_v16 r = 0.0f;
@@ -265,7 +273,7 @@ void SpAttnKv(tapa::istream<float_v16>& qkv_s, tapa::mmap<float_v16> kc0,
               tapa::ostreams<float_v16, kKNH>& k_s, tapa::ostreams<float_v16, kKNH>& v_s,
               int cur_pos) {
   float_v16 kn[kCWords], vn[kCWords];
-  for (int l = 0; l < kKL; ++l) {
+  for (int l = 0; l < kSpL; ++l) {
     const int lb = l * kKMaxT * kGroupWords;
     for (int w = 0; w < 3 * kCWords; ++w) {
 #pragma HLS PIPELINE II=1
@@ -323,7 +331,7 @@ void SpAttnKv(tapa::istream<float_v16>& qkv_s, tapa::mmap<float_v16> kc0,
 //   m' = max(m, s); l' = l e^(m-m') + e^(s-m'); acc' = acc e^(m-m') + e^(s-m') v
 void SpAttnHead(tapa::istream<float_v16>& q_s, tapa::istream<float_v16>& k_s,
                 tapa::istream<float_v16>& v_s, tapa::ostream<float_v16>& o_s, int cur_pos) {
-  for (int layer = 0; layer < kKL; ++layer) {
+  for (int layer = 0; layer < kSpL; ++layer) {
     float_v16 q[kHeadWords];
     for (int w = 0; w < kHeadWords; ++w) {
 #pragma HLS PIPELINE II=1
@@ -364,7 +372,7 @@ void SpAttnHead(tapa::istream<float_v16>& q_s, tapa::istream<float_v16>& k_s,
 
 // Collects the heads' outputs (48 words per layer) for Ctrl.
 void SpAttnOut(tapa::istreams<float_v16, kKNH>& o_s, tapa::ostream<float_v16>& ao_s) {
-  for (int i = 0; i < kKL * kCWords; ++i) {
+  for (int i = 0; i < kSpL * kCWords; ++i) {
 #pragma HLS PIPELINE II=1
     const int w = i % kCWords;
     float_v16 v;
@@ -383,7 +391,9 @@ void SpatialDecode(tapa::mmaps<float_v16, kSpPorts> w, tapa::mmap<float_v16> kc0
                    tapa::mmap<float_v16> dbg, int cur_pos) {
   tapa::stream<float_v16, 8> in_s("in_s");
   tapa::stream<float_v16, 2> res_s("res_s");
-  tapa::streams<float_v16, kSpPorts, 512> w_s("w_s");  // per-port weight prefetch
+  // Weight prefetch: 8,192-word streams. TAPA builds FIFOs this deep and wide
+  // from URAM, so the readers keep reading HBM while the PEs wait on attention.
+  tapa::streams<float_v16, kSpPorts, kSpPrefetch> w_s("w_s");
   tapa::streams<float_v16, kSpPorts, 4> x_s("x_s");
   tapa::streams<float, kSpPorts, 2 * kSpRows> y_s("y_s");
   tapa::stream<float, 64> yo_s("yo_s");

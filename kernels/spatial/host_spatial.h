@@ -15,7 +15,7 @@ namespace gpt2 {
 // Weight matrix m of a token (kernel.h, execution order), and its valid rows.
 inline const float* spatial_mat(const Weights& w, int m, int* oc_valid) {
   *oc_valid = mat_oc(m);
-  if (m == 4 * kL) {
+  if (m == 4 * kSpL) {
     *oc_valid = kV;  // LM head: padded vocabulary rows are zero
     return w.wte;
   }

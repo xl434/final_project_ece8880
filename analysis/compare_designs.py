@@ -12,8 +12,10 @@ so the token time is the sum of
   * fixed per-layer overhead of the controller and the hand-offs between units
     (LayerNorm 350 cycles, vector broadcasts and transfers, pipeline fill:
     about 2,300 cycles, from the HLS latencies of the SpCtrl functions).
-The 512-word weight FIFOs let the readers run ahead during these gaps; that
-overlap is ignored here (pessimistic). Same clock (300 MHz) and HBM limit
+Without prefetch (first version, 512-word FIFOs) these add up. With the URAM
+prefetch FIFO (B = 8,192 words per port) the readers keep reading during the
+gaps G = attention + overhead, so a layer takes
+  max(reader: W*1.33 + max(0, G - B*1.33),  PEs: W + G),   W = 18,432 words. Same clock (300 MHz) and HBM limit
 (14.4 GB/s per pseudo-channel, x1.33 on every port read) as fpga_estimate.py.
 The bound is the HBM limit (460 GB/s / bytes per token, results/analysis/token_bound.csv).
 Writes results/design_comparison.csv and results/figures/decode_temporal_vs_spatial.png.
@@ -37,6 +39,19 @@ def spatial_ms(ctx, hbm=True):
     return cyc / F * 1e3
 
 
+BUF_WORDS = 8_192
+
+
+def spatial_prefetch_ms(ctx, hbm=True):
+    s = SLOW if hbm else 1.0
+    pos = ctx - 1
+    gap = ROW_CYC * (pos + 1) * s + LAYER_OVH
+    reader = LAYER_WORDS * s + max(0.0, gap - BUF_WORDS * s)
+    pes = LAYER_WORDS + gap
+    cyc = L * max(reader, pes) + LM_WORDS * s + 400
+    return cyc / F * 1e3
+
+
 def main():
     tmp = {int(r["context"]): r for r in csv.DictReader(open(os.path.join(ROOT, "results", "fpga_estimate.csv")))}
     cpu = {(int(r["threads"]), int(r["context"])): float(r["decode_tok_s"])
@@ -52,6 +67,7 @@ def main():
                          temporal_with_10us_launches_tok_s=1e3 / (t_ms + 98 * 0.010),
                          spatial_tok_s=1e3 / spatial_ms(ctx),
                          spatial_with_10us_launch_tok_s=1e3 / (spatial_ms(ctx) + 0.010),
+                         spatial_prefetch_tok_s=1e3 / (spatial_prefetch_ms(ctx) + 0.010),
                          hbm_bound_tok_s=bound[ctx]))
     path = os.path.join(ROOT, "results", "design_comparison.csv")
     with open(path, "w", newline="") as f:
@@ -63,7 +79,8 @@ def main():
     for r in rows:
         print(f"ctx {r['context']:4d}: CPU {r['cpu_8threads_tok_s']:.0f}, temporal "
               f"{r['temporal_with_10us_launches_tok_s']:.0f} (no launch cost {r['temporal_tok_s']:.0f}), "
-              f"spatial {r['spatial_with_10us_launch_tok_s']:.0f}, HBM bound {r['hbm_bound_tok_s']:.0f} tok/s")
+              f"spatial {r['spatial_with_10us_launch_tok_s']:.0f}, + prefetch "
+              f"{r['spatial_prefetch_tok_s']:.0f}, HBM bound {r['hbm_bound_tok_s']:.0f} tok/s")
 
     import matplotlib
     matplotlib.use("Agg")
@@ -72,6 +89,7 @@ def main():
     series = [("CPU, 8 threads (measured)", "cpu_8threads_tok_s", SLOTS[1]),
               ("FPGA temporal, 98 launches/token (estimate)", "temporal_with_10us_launches_tok_s", SLOTS[3]),
               ("FPGA spatial, 1 launch/token (estimate)", "spatial_with_10us_launch_tok_s", SLOTS[2]),
+              ("FPGA spatial + URAM weight prefetch (estimate)", "spatial_prefetch_tok_s", SLOTS[0]),
               ("HBM bandwidth bound", "hbm_bound_tok_s", "#b8b6b0")]
     fig, ax = plt.subplots(figsize=(8, 4.4), facecolor=SURF)
     ax.set_facecolor(SURF)

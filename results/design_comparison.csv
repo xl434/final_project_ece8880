@@ -1,4 +1,4 @@
-context,cpu_8threads_tok_s,temporal_tok_s,temporal_with_10us_launches_tok_s,spatial_tok_s,spatial_with_10us_launch_tok_s,hbm_bound_tok_s
-128,52.7,212.9,176.2,611.5,607.7,909.3
-512,44.8,176.0,150.1,509.2,506.7,861.1
-1024,39.1,143.0,125.4,416.4,414.7,804.3
+context,cpu_8threads_tok_s,temporal_tok_s,temporal_with_10us_launches_tok_s,spatial_tok_s,spatial_with_10us_launch_tok_s,spatial_prefetch_tok_s,hbm_bound_tok_s
+128,52.7,212.9,176.2,611.5,607.7,692.5,909.3
+512,44.8,176.0,150.1,509.2,506.7,579.3,861.1
+1024,39.1,143.0,125.4,416.4,414.7,462.1,804.3

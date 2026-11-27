@@ -16,6 +16,7 @@
 #include "host_spatial.h"
 
 DEFINE_string(bitstream, "", "path to bitstream (.xo / .xclbin); empty = software simulation");
+DEFINE_bool(rtl_quick, false, "only the decode0 case (RTL co-simulation)");
 
 using namespace gpt2;
 
@@ -33,7 +34,7 @@ static CpuRef cpu_step(const Weights& w, int token, int pos, std::vector<float>&
   CpuRef r;
   std::vector<float> x(kC), h(kC), qkv(kC3), a(kC), t(kC), u(kC4), gl(kC4);
   encoder_forward(x.data(), &token, 1, pos, w.wte, w.wpe, kC);
-  for (int l = 0; l < kL; ++l) {
+  for (int l = 0; l < kSpL; ++l) {
     float* kl = kc.data() + (size_t)l * kMaxT * kC;
     float* vl = vc.data() + (size_t)l * kMaxT * kC;
     layernorm_forward(h.data(), x.data(), w.l_ln1w(l), w.l_ln1b(l), 1, kC);
@@ -53,10 +54,12 @@ static CpuRef cpu_step(const Weights& w, int token, int pos, std::vector<float>&
   }
   r.lnf.resize(kC);
   layernorm_forward(r.lnf.data(), x.data(), w.lnfw, w.lnfb, 1, kC);
-  std::vector<float> logits(kV);
-  lm_head_forward(logits.data(), r.lnf.data(), w.wte, kC, kV);
-  r.token = argmax(logits.data(), kV);
-  r.logit = logits[r.token];
+  if (kSpLm) {
+    std::vector<float> logits(kV);
+    lm_head_forward(logits.data(), r.lnf.data(), w.wte, kC, kV);
+    r.token = argmax(logits.data(), kV);
+    r.logit = logits[r.token];
+  }
   return r;
 }
 
@@ -101,7 +104,7 @@ static void run_case(TbReport& rep, const std::string& name, const Weights& w, D
   const int got_tok = (int)res[0];
   std::printf("%s: token %d at position %d (%.0f us): kernel -> %d (logit %.6f), cpu -> %d "
               "(logit %.6f)\n", name.c_str(), token, pos, us, got_tok, res[1], r.token, r.logit);
-  for (int l = 0; l < kL; ++l) {
+  for (int l = 0; l < kSpL; ++l) {
     char n[48];
     std::snprintf(n, sizeof n, "%s l%02d_res2", name.c_str(), l);
     rep.check(n, d.dbg.data() + (size_t)l * kC, r.res[l].data(), kC);
@@ -109,7 +112,7 @@ static void run_case(TbReport& rep, const std::string& name, const Weights& w, D
   }
   rep.check(name + " lnf", d.dbg.data() + (size_t)kL * kC, r.lnf.data(), kC);
   std::vector<float> kr(kC * (pos + 1)), vr(kC * (pos + 1));
-  for (int l = 0; l < kL; ++l) {
+  for (int l = 0; l < kSpL; ++l) {
     spatial_kv_get(d.k, l, kr.data(), pos, 1);
     spatial_kv_get(d.v, l, vr.data(), pos, 1);
     char n[48];
@@ -120,14 +123,16 @@ static void run_case(TbReport& rep, const std::string& name, const Weights& w, D
     ref.insert(ref.end(), r.vrow[l].begin(), r.vrow[l].end());
     rep.check(n, got.data(), ref.data(), 2 * kC);
   }
-  rep.expect(name + " token", got_tok == r.token);
-  rep.check(name + " logit", &res[1], &r.logit, 1);
+  if (kSpLm) {
+    rep.expect(name + " token", got_tok == r.token);
+    rep.check(name + " logit", &res[1], &r.logit, 1);
+  }
 }
 
 int main(int argc, char** argv) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
-  std::printf("SpatialDecode: %d weight ports / PEs, K and V on %d ports each, mode: %s\n",
-              kSpPorts, kKvGroups, run_mode());
+  std::printf("SpatialDecode: %d weight ports / PEs, K and V on %d ports each, %d layers%s, "
+              "mode: %s\n", kSpPorts, kKvGroups, kSpL, kSpLm ? " + LM head" : "", run_mode());
   TbReport rep("spatial");
   Weights w;
   load_gpt2_weights(w, default_model_dir() + "/gpt2_124M.bin");
@@ -145,6 +150,7 @@ int main(int argc, char** argv) {
     }
     run_case(rep, "decode0", w, d, token, pos, kc, vc, true);
   }
+  if (FLAGS_rtl_quick) return rep.finish();
   {  // first prompt token, empty cache
     std::vector<float> kc(cache, 0.0f), vc(cache, 0.0f);
     run_case(rep, "pos0", w, d, golden::i32("prompt_ids.i32")[0], 0, kc, vc);
