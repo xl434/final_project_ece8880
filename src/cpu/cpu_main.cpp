@@ -58,6 +58,7 @@ struct Args {
   std::string threads;
   std::string ctx = "128,512,1024";
   int reps = 3;
+  bool stream = false;  // generate: print each token as it is produced (for demo.py)
 };
 
 Args parse(int argc, char** argv) {
@@ -77,6 +78,7 @@ Args parse(int argc, char** argv) {
     else if (k == "--threads") a.threads = val();
     else if (k == "--ctx") a.ctx = val();
     else if (k == "--reps") a.reps = std::atoi(val().c_str());
+    else if (k == "--stream") a.stream = true;
     else {
       std::fprintf(stderr, "unknown option %s\n", k.c_str());
       std::exit(2);
@@ -121,6 +123,20 @@ int run_generate(const Args& a) {
                                 ? golden::i32("prompt_ids.i32")
                                 : read_binary<int>(a.prompt);
   State st;
+  if (a.stream) {
+    // one line per token, flushed: "@tok <id> <ms since the prompt started>"
+    Timer t;
+    int next = forward(w, st, prompt.data(), (int)prompt.size());
+    std::printf("@tok %d %.3f\n", next, t.ms());
+    std::fflush(stdout);
+    for (int i = 1; i < a.n; i++) {
+      next = forward(w, st, &next, 1);
+      std::printf("@tok %d %.3f\n", next, t.ms());
+      std::fflush(stdout);
+    }
+    std::printf("@done threads=%d\n", omp_get_max_threads());
+    return 0;
+  }
   double prefill_ms = 0;
   std::vector<double> dms;
   auto out = generate(w, st, prompt, a.n, nullptr, &prefill_ms, &dms);

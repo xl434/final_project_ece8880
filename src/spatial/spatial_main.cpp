@@ -24,6 +24,7 @@ DEFINE_string(prompt, "", "int32 prompt token-ID file (default data/prompt_ids.i
 DEFINE_int32(n, 32, "tokens to generate");
 DEFINE_bool(check, false, "compare generated IDs with data/output_ids.i32");
 DEFINE_string(expect, "", "int32 file of expected output IDs");
+DEFINE_bool(stream, false, "print each token as it is produced (for demo.py)");
 
 using namespace gpt2;
 
@@ -79,6 +80,19 @@ int main(int argc, char** argv) {
 
   t.reset();
   int pos = 0, next = -1;
+  if (FLAGS_stream) {
+    // one line per token, flushed: "@tok <id> <ms since the prompt started>"
+    for (int id : prompt) next = step(w, d, id, pos++);
+    std::printf("@tok %d %.3f\n", next, t.ms());
+    std::fflush(stdout);
+    for (int i = 1; i < FLAGS_n; ++i) {
+      next = step(w, d, next, pos++);
+      std::printf("@tok %d %.3f\n", next, t.ms());
+      std::fflush(stdout);
+    }
+    std::printf("@done %s\n", FLAGS_bitstream.empty() ? "software-simulation" : "hardware");
+    return 0;
+  }
   for (int id : prompt) next = step(w, d, id, pos++);
   const double prompt_ms = t.ms();
   std::vector<int> out{next};
