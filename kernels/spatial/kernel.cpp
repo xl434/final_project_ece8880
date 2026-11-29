@@ -96,22 +96,21 @@ void SpCollect(tapa::istreams<float, kSpPorts>& y_s, tapa::ostream<float>& yo_s)
 }
 
 // ---------------------------------------------------------------- Ctrl
+// Each GEMV pass (broadcast the input vector, then receive the outputs) is one
+// pipelined loop with a non-blocking receive. Two pitfalls, both RTL-only
+// deadlocks that software simulation (strict C order) does not show:
+// * As two separate loops HLS scheduled them as independent blocks (different
+//   streams, no shared buffer) and started the receive before the broadcast.
+// * In one loop with a blocking read, the first read (iteration nx) stalls the
+//   whole pipeline while the last broadcast writes are still in later stages,
+//   so the PEs never get their full input. try_read keeps the pipeline moving.
 
 static void read_words(tapa::istream<float_v16>& in_s, float_v16* buf, int n) {
+#pragma HLS INLINE
   for (int i = 0; i < n; ++i) {
 #pragma HLS PIPELINE II=1
 #pragma HLS LOOP_TRIPCOUNT min=kCWords max=kMaxCWords avg=kCWords
     buf[i] = in_s.read();
-  }
-}
-
-// Sends an input vector to every PE.
-static void bcast(tapa::ostreams<float_v16, kSpPorts>& x_s, const float_v16* buf, int n) {
-  for (int i = 0; i < n; ++i) {
-#pragma HLS PIPELINE II=1
-#pragma HLS LOOP_TRIPCOUNT min=kCWords max=kMaxCWords avg=kCWords
-    const float_v16 v = buf[i];
-    for (int p = 0; p < kSpPorts; ++p) x_s[p].write(v);
   }
 }
 
@@ -124,6 +123,7 @@ static float sum8(const float a[8]) {
 // three pipelined passes (sum, squared deviations, normalize).
 static void layernorm(const float_v16 x[kCWords], const float_v16 g[kCWords],
                       const float_v16 b[kCWords], float_v16 y[kCWords]) {
+#pragma HLS INLINE
   float acc[8];
 #pragma HLS ARRAY_PARTITION variable=acc type=complete
   for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
@@ -158,6 +158,7 @@ static void layernorm(const float_v16 x[kCWords], const float_v16 g[kCWords],
 }
 
 static void copy_words(const float_v16 src[kCWords], float_v16 dst[kCWords]) {
+#pragma HLS INLINE
   for (int i = 0; i < kCWords; ++i) {
 #pragma HLS PIPELINE II=1
     dst[i] = src[i];
@@ -166,25 +167,37 @@ static void copy_words(const float_v16 src[kCWords], float_v16 dst[kCWords]) {
 
 enum RecvMode { kBias = 0, kBiasResidual = 1, kBiasGelu = 2 };
 
-// Receives n GEMV outputs (row order), adds the bias and, depending on mode,
+// One GEMV pass: sends the nx-word input vector xin to every PE, then
+// receives the n outputs (row order), adds the bias and, depending on mode,
 // the residual (x) or GELU, and packs them into words of out. out must not be
-// x: an in-place update makes HLS serialize the loop (II = 6).
-static void recv(tapa::istream<float>& yo_s, const float_v16* bias, const float_v16* x,
+// x or xin: an in-place update makes HLS serialize the loop (II = 6).
+static void gemv(tapa::ostreams<float_v16, kSpPorts>& x_s, const float_v16* xin, int nx,
+                 tapa::istream<float>& yo_s, const float_v16* bias, const float_v16* x,
                  float_v16* out, int n, int mode) {
+#pragma HLS INLINE
   const float kS = 0.7978845608028654f;  // sqrt(2/pi)
   float_v16 tmp;
-  for (int i = 0; i < n; ++i) {
+  int i = 0, j = 0;
+  while (j < n) {
 #pragma HLS PIPELINE II=1
-#pragma HLS LOOP_TRIPCOUNT min=kKC max=kKC4 avg=kKC4
-    const int wd = i / kVec, ln = i % kVec;
-    float v = yo_s.read() + bias[wd][ln];
-    if (mode == kBiasResidual) v += x[wd][ln];
-    if (mode == kBiasGelu) {
-      const float u = kS * (v + 0.044715f * v * v * v);
-      v = v / (1.0f + std::exp(-2.0f * u));
+#pragma HLS LOOP_TRIPCOUNT min=kCWords+kKC max=kCWords+kKC4 avg=kCWords+kKC4
+    float y;
+    if (i < nx) {
+      const float_v16 v = xin[i];
+      for (int p = 0; p < kSpPorts; ++p) x_s[p].write(v);
+      ++i;
+    } else if (yo_s.try_read(y)) {
+      const int wd = j / kVec, ln = j % kVec;
+      float v = y + bias[wd][ln];
+      if (mode == kBiasResidual) v += x[wd][ln];
+      if (mode == kBiasGelu) {
+        const float u = kS * (v + 0.044715f * v * v * v);
+        v = v / (1.0f + std::exp(-2.0f * u));
+      }
+      tmp[ln] = v;
+      if (ln == kVec - 1) out[wd] = tmp;
+      ++j;
     }
-    tmp[ln] = v;
-    if (ln == kVec - 1) out[wd] = tmp;
   }
 }
 
@@ -194,37 +207,33 @@ void SpCtrl(tapa::istream<float_v16>& in_s, tapa::ostream<float_v16>& res_s,
             tapa::ostreams<float_v16, kSpPorts>& x_s, tapa::istream<float>& yo_s,
             tapa::ostream<float_v16>& qkv_s, tapa::istream<float_v16>& ao_s,
             tapa::mmap<float_v16> dbg) {
-  float_v16 x[kCWords], xn[kCWords], g[kCWords], b[kCWords], vec[kMaxCWords],
+  float_v16 x[kCWords], xn[kCWords], g[kCWords], b[kCWords], xin[kCWords], hid[kMaxCWords],
       bias[kMaxCWords];
   read_words(in_s, x, kCWords);
   for (int l = 0; l < kSpL; ++l) {
     // ln1 -> QKV -> attention
     read_words(in_s, g, kCWords);
     read_words(in_s, b, kCWords);
-    layernorm(x, g, b, vec);
-    bcast(x_s, vec, kCWords);
+    layernorm(x, g, b, xin);
     read_words(in_s, bias, 3 * kCWords);
-    recv(yo_s, bias, x, vec, 3 * kKC, kBias);
+    gemv(x_s, xin, kCWords, yo_s, bias, x, hid, 3 * kKC, kBias);
     for (int i = 0; i < 3 * kCWords; ++i) {
 #pragma HLS PIPELINE II=1
-      qkv_s.write(vec[i]);
+      qkv_s.write(hid[i]);
     }
     // attention projection + residual
     read_words(in_s, bias, kCWords);
-    read_words(ao_s, vec, kCWords);
-    bcast(x_s, vec, kCWords);
-    recv(yo_s, bias, x, xn, kKC, kBiasResidual);
+    read_words(ao_s, xin, kCWords);
+    gemv(x_s, xin, kCWords, yo_s, bias, x, xn, kKC, kBiasResidual);
     copy_words(xn, x);
     // ln2 -> FC -> GELU -> FC projection + residual
     read_words(in_s, g, kCWords);
     read_words(in_s, b, kCWords);
-    layernorm(x, g, b, vec);
-    bcast(x_s, vec, kCWords);
+    layernorm(x, g, b, xin);
     read_words(in_s, bias, kMaxCWords);
-    recv(yo_s, bias, x, vec, kKC4, kBiasGelu);
+    gemv(x_s, xin, kCWords, yo_s, bias, x, hid, kKC4, kBiasGelu);
     read_words(in_s, bias, kCWords);
-    bcast(x_s, vec, kMaxCWords);
-    recv(yo_s, bias, x, xn, kKC, kBiasResidual);
+    gemv(x_s, hid, kMaxCWords, yo_s, bias, x, xn, kKC, kBiasResidual);
     copy_words(xn, x);
     for (int i = 0; i < kCWords; ++i) {
 #pragma HLS PIPELINE II=1
@@ -235,23 +244,30 @@ void SpCtrl(tapa::istream<float_v16>& in_s, tapa::ostream<float_v16>& res_s,
   // lowest token ID, like torch.argmax)
   read_words(in_s, g, kCWords);
   read_words(in_s, b, kCWords);
-  layernorm(x, g, b, vec);
+  layernorm(x, g, b, xin);
   for (int i = 0; i < kCWords; ++i) {
 #pragma HLS PIPELINE II=1
-    dbg[kKL * kCWords + i] = vec[i];
+    dbg[kKL * kCWords + i] = xin[i];
   }
   float best = 0.0f;
   int best_i = -1;  // no LM head (test build): token -1
   if (kSpLm) {
-    bcast(x_s, vec, kCWords);
     best = -INFINITY;
     best_i = 0;
-    for (int i = 0; i < kKVp; ++i) {
+    int i = 0, j = 0;
+    while (j < kKVp) {  // broadcast, then argmax (one loop, as in gemv)
 #pragma HLS PIPELINE II=1
-      const float v = yo_s.read();
-      if (i < kKV && v > best) {
-        best = v;
-        best_i = i;
+      float v;
+      if (i < kCWords) {
+        const float_v16 xv = xin[i];
+        for (int p = 0; p < kSpPorts; ++p) x_s[p].write(xv);
+        ++i;
+      } else if (yo_s.try_read(v)) {
+        if (j < kKV && v > best) {
+          best = v;
+          best_i = j;
+        }
+        ++j;
       }
     }
   }
