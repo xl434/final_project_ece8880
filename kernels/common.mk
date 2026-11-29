@@ -26,7 +26,7 @@ HDRS := $(wildcard *.h $(ROOT)/kernels/common/*.h $(ROOT)/src/common/*.h $(ROOT)
         $(ROOT)/data/golden_loader.h
 
 .DEFAULT_GOAL := tb
-.PHONY: tb swsim hls cosim hwemu xclbin_hw_emu hw_emu clean cleanall
+.PHONY: tb swsim hls cosim hwemu xclbin_hw_emu hw_emu xclbin clean cleanall
 
 $(B)/kernel.o: kernel.cpp $(HDRS) Makefile
 	@mkdir -p $(B)
@@ -73,7 +73,7 @@ hwemu: cosim
 # Vitis hardware emulation: link this one kernel into the U55C shell with the
 # HBM placement from src/host/link_config.ini (its nk=/sp= lines for $(TOP)),
 # then run the same testbench against the emulated card (XRT + HBM model).
-LINK_INI := $(ROOT)/src/host/link_config.ini
+LINK_INI ?= $(ROOT)/src/host/link_config.ini
 $(B)/link_hw_emu.ini: $(LINK_INI)
 	@mkdir -p $(B)
 	{ echo "[connectivity]"; grep -E '^(nk=$(TOP):|sp=$(TOP)_1\.)' $<; } > $@
@@ -91,6 +91,21 @@ xclbin_hw_emu: $(B)/$(NAME).hw_emu.xclbin
 hw_emu: $(B)/tb $(B)/$(NAME).hw_emu.xclbin $(B)/emconfig.json
 	cd $(B) && XCL_EMULATION_MODE=hw_emu ./tb --bitstream=$(B)/$(NAME).hw_emu.xclbin $(HWEMU_ARGS) \
 	2>&1 | tee $(B)/hw_emu_run.log; test $${PIPESTATUS[0]} -eq 0
+
+# Hardware build (synthesis + place and route) -> $(B)/$(NAME).xclbin for the
+# board, same HBM placement. Takes hours; log in $(B)/vpp_hw.log, timing and
+# utilization reports in $(B)/vpp_hw/reports.
+$(B)/link_hw.ini: $(LINK_INI)
+	@mkdir -p $(B)
+	{ echo "[connectivity]"; grep -E '^(nk=$(TOP):|sp=$(TOP)_1\.)' $<; } > $@
+
+$(B)/$(NAME).xclbin: $(B)/$(NAME).xo $(B)/link_hw.ini
+	v++ -l -t hw --platform $(PLATFORM) --config $(B)/link_hw.ini \
+	--vivado.synth.jobs 16 --vivado.impl.jobs 16 \
+	--temp_dir $(B)/vpp_hw --log_dir $(B)/vpp_hw/logs --report_dir $(B)/vpp_hw/reports \
+	-o $@ $< 2>&1 | tee $(B)/vpp_hw.log; test $${PIPESTATUS[0]} -eq 0
+
+xclbin: $(B)/$(NAME).xclbin
 
 clean:
 	rm -f $(B)/*.o $(B)/tb

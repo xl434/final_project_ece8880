@@ -5,6 +5,11 @@
 //   spatial_main [--bitstream=FILE] [--prompt=FILE.i32] [--n=32]
 //                [--check] [--expect=FILE.i32]
 //
+// --bitstream selects the backend: none = TAPA software simulation, .xo = TAPA
+// RTL co-simulation, .xclbin = the U55C board through XRT. On the board the
+// weights, parameters and KV cache are copied to HBM once and stay there; per
+// token only the input vector (3 KB) goes down and the result word comes back.
+//
 // The prompt is fed one token at a time (decode path, filling the KV cache),
 // then n tokens are generated greedily. Embedding lookup and tokenization run
 // on the host. --check compares the generated IDs with data/output_ids.i32,
@@ -12,6 +17,10 @@
 #include <gflags/gflags.h>
 
 #include <cstdio>
+#include <string>
+#include <xrt/xrt_bo.h>
+#include <xrt/xrt_device.h>
+#include <xrt/xrt_kernel.h>
 
 #include "../../data/golden_loader.h"
 #include "../../kernels/spatial/host_spatial.h"
@@ -41,11 +50,60 @@ struct Device {
   }
 };
 
+// The kernel on the board: one buffer per kernel argument, in its HBM bank
+// (src link: kernels/spatial/link.ini), filled once from the packed host copy.
+struct Board {
+  xrt::device dev;
+  xrt::kernel krn;
+  std::vector<xrt::bo> bufs;  // kernel arguments 0..31 (w_0..w_23, kc0..2, vc0..2, io, dbg)
+  xrt::run run;
+  double kernel_ms = 0;  // total time in kernel calls (launch to done)
+
+  Board(const std::string& xclbin, Device& d) : dev(0) {
+    krn = xrt::kernel(dev, dev.load_xclbin(xclbin), "SpatialDecode");
+    std::vector<std::pair<void*, size_t>> host;  // in argument order
+    for (auto& b : d.w) host.push_back({b.data(), b.size() * 4});
+    for (auto& b : d.k) host.push_back({b.data(), b.size() * 4});
+    for (auto& b : d.v) host.push_back({b.data(), b.size() * 4});
+    host.push_back({d.io.data(), d.io.size() * 4});
+    host.push_back({d.dbg.data(), d.dbg.size() * 4});
+    run = xrt::run(krn);
+    for (int i = 0; i < (int)host.size(); ++i) {
+      bufs.emplace_back(dev, host[i].second, krn.group_id(i));
+      bufs[i].write(host[i].first);
+      bufs[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      run.set_arg(i, bufs[i]);
+    }
+  }
+
+  // x (the first kCWords words of io) down, kernel call, result word back.
+  int step(const aligned_vector<float>& io, int pos) {
+    xrt::bo& b = bufs[kSpPorts + 2 * kKvGroups];
+    b.write(io.data(), (size_t)kCWords * 64, 0);
+    b.sync(XCL_BO_SYNC_BO_TO_DEVICE, (size_t)kCWords * 64, 0);
+    Timer t;
+    run.set_arg(kSpPorts + 2 * kKvGroups + 2, pos);
+    run.start();
+    run.wait();
+    kernel_ms += t.ms();
+    float r[16];
+    b.sync(XCL_BO_SYNC_BO_FROM_DEVICE, 64, (size_t)kIoResult * 64);
+    b.read(r, 64, (size_t)kIoResult * 64);
+    return (int)r[0];
+  }
+};
+static Board* board = nullptr;  // set when --bitstream is an .xclbin
+
+static bool is_xclbin(const std::string& f) {
+  return f.size() > 7 && f.compare(f.size() - 7, 7, ".xclbin") == 0;
+}
+
 // One decode step: token at position pos. Returns the argmax next token.
 static int step(const Weights& w, Device& d, int token, int pos) {
   std::vector<float> x(kC);
   encoder_forward(x.data(), &token, 1, pos, w.wte, w.wpe, kC);  // host: table lookup
   spatial_set_x(d.io, x.data());
+  if (board) return board->step(d.io, pos);
   tapa::invoke(SpatialDecode, FLAGS_bitstream,
                tapa::read_only_mmaps<float, kSpPorts>(d.w).reinterpret<float_v16>(),
                tapa::read_write_mmap<float>(d.k[0]).reinterpret<float_v16>(),
@@ -77,6 +135,13 @@ int main(int argc, char** argv) {
   Timer t;
   Device d(w);
   std::printf("[spatial] packed weights in %.0f ms\n", t.ms());
+  if (is_xclbin(FLAGS_bitstream)) {
+    t.reset();
+    board = new Board(FLAGS_bitstream, d);
+    std::printf("[spatial] board: loaded %s, weights + KV cache in HBM in %.0f ms\n",
+                FLAGS_bitstream.c_str(), t.ms());
+  }
+  const char* mode = board ? "hardware" : FLAGS_bitstream.empty() ? "software-simulation" : "rtl-cosim";
 
   t.reset();
   int pos = 0, next = -1;
@@ -90,7 +155,7 @@ int main(int argc, char** argv) {
       std::printf("@tok %d %.3f\n", next, t.ms());
       std::fflush(stdout);
     }
-    std::printf("@done %s\n", FLAGS_bitstream.empty() ? "software-simulation" : "hardware");
+    std::printf("@done %s\n", mode);
     return 0;
   }
   for (int id : prompt) next = step(w, d, id, pos++);
@@ -106,9 +171,13 @@ int main(int argc, char** argv) {
   std::printf("\noutput ids:");
   for (int id : out) std::printf(" %d", id);
   if (tok.ok()) std::printf("\n---\n%s%s\n---\n", tok.decode(prompt).c_str(), tok.decode(out).c_str());
-  std::printf("[spatial] wall time: prompt %.1f ms (%zu tokens), generation %.1f ms (%d tokens) "
-              "-- simulation time, not FPGA performance\n",
-              prompt_ms, prompt.size(), gen_ms, FLAGS_n - 1);
+  std::printf("[spatial] wall time (%s): prompt %.1f ms (%zu tokens), generation %.1f ms (%d tokens)\n",
+              mode, prompt_ms, prompt.size(), gen_ms, FLAGS_n - 1);
+  if (board) {
+    const int calls = (int)prompt.size() + FLAGS_n - 1;
+    std::printf("[spatial] board: %.1f tokens/s generation; kernel %.3f ms per call (%d calls)\n",
+                (FLAGS_n - 1) / (gen_ms / 1000), board->kernel_ms / calls, calls);
+  }
 
   if (FLAGS_check || !FLAGS_expect.empty()) {
     const auto ref = FLAGS_expect.empty() ? golden::i32("output_ids.i32")

@@ -1,6 +1,10 @@
 # Host program for the spatial decode kernel: build/bin/spatial_main.
 ROOT := $(abspath ../..)
 include ../host/host.mk
+# XRT native API for the board backend (buffers stay in HBM across tokens)
+XRT := /opt/xilinx/xrt
+GXX_FLAGS += -I$(XRT)/include
+LIB += -L$(XRT)/lib -Wl,-rpath,$(XRT)/lib -lxrt_coreutil
 
 .DEFAULT_GOAL := spatial_main
 .PHONY: spatial_main swsim clean

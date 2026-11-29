@@ -5,12 +5,12 @@ appear token by token together with live speed metrics.
   python3 demo.py [--n 40] [--threads 8] [--bitstream FILE.xclbin]
 
 * CPU:  our C++ model (build/bin/cpu_main generate --stream). Speed is measured.
-* FPGA: TODO. Will run the spatial decode kernel on a U55C board
-  (build/bin/spatial_main --stream --bitstream=FILE.xclbin, one kernel call per
-  token) once the hardware build and the board host are done. Until then the
-  option only prints this note.
+* FPGA: the spatial decode kernel on the U55C board (build/bin/spatial_main
+  --stream --bitstream=FILE.xclbin, one kernel call per token, weights and KV
+  cache kept in HBM). Default image: build/kernels/spatial/spatial.xclbin
+  (make -C kernels/spatial xclbin).
 Tokenization runs on the host (Hugging Face GPT-2 tokenizer); greedy decoding.
-Build first: make -C src/cpu
+Build first: make -C src/cpu (CPU), make -C src/spatial (FPGA host)
 """
 import argparse
 import os
@@ -39,7 +39,6 @@ def command(backend, ids_file, args):
         if args.threads:
             cmd += ["--threads", str(args.threads)]
         return cmd
-    # TODO(board): the spatial kernel on the U55C
     return [os.path.join(BIN, "spatial_main"), "--stream", f"--prompt={ids_file}", f"--n={args.n}",
             f"--bitstream={args.bitstream}"]
 
@@ -97,16 +96,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--n", type=int, default=40, help="tokens to generate (default 40)")
     ap.add_argument("--threads", type=int, default=0, help="CPU threads (default: all)")
-    ap.add_argument("--bitstream", default="", help="FPGA image (.xclbin) for the board run (TODO)")
+    ap.add_argument("--bitstream", default=os.path.join(ROOT, "build", "kernels", "spatial", "spatial.xclbin"),
+                    help="FPGA image (default: build/kernels/spatial/spatial.xclbin)")
     args = ap.parse_args()
 
     console.print("[bold]GPT-2 (124M) demo[/bold]  —  greedy decoding, FP32")
     choice = console.input("Run on  [1] CPU   [2] FPGA  : ").strip()
     backend = "fpga" if choice == "2" else "cpu"
-    if backend == "fpga" and not args.bitstream:
-        # TODO(board): needs the hardware build (.xclbin) of the spatial kernel and the board host
-        sys.exit("FPGA backend: not available yet (TODO: hardware build + U55C board run). "
-                 "Use the CPU backend for now.")
+    if backend == "fpga" and not os.path.exists(args.bitstream):
+        sys.exit(f"FPGA image {args.bitstream} not found: build it first (make -C kernels/spatial xclbin)")
     exe = os.path.join(BIN, "cpu_main" if backend == "cpu" else "spatial_main")
     if not os.path.exists(exe):
         sys.exit(f"{exe} not found: build it first (make -C src/{'cpu' if backend == 'cpu' else 'spatial'})")
