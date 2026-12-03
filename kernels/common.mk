@@ -99,9 +99,17 @@ $(B)/link_hw.ini: $(LINK_INI)
 	@mkdir -p $(B)
 	{ echo "[connectivity]"; grep -E '^(nk=$(TOP):|sp=$(TOP)_1\.)' $<; } > $@
 
+# Kernel clock (MHz), parallel Vivado synthesis jobs (each needs a few GB; the
+# workspace memory limit is what counts, not the host's), and runtime-optimized
+# implementation (shorter place and route, slightly lower clock quality).
+KERNEL_FREQ ?= 225
+SYNTH_JOBS ?= 2
+IMPL_FAST := $(foreach s,OPT_DESIGN PLACE_DESIGN ROUTE_DESIGN,--vivado.prop run.impl_1.STEPS.$(s).ARGS.DIRECTIVE=RuntimeOptimized)
+
 $(B)/$(NAME).xclbin: $(B)/$(NAME).xo $(B)/link_hw.ini
 	v++ -l -t hw --platform $(PLATFORM) --config $(B)/link_hw.ini \
-	--vivado.synth.jobs 16 --vivado.impl.jobs 16 \
+	--kernel_frequency $(KERNEL_FREQ) $(IMPL_FAST) \
+	--vivado.synth.jobs $(SYNTH_JOBS) --vivado.impl.jobs 1 \
 	--temp_dir $(B)/vpp_hw --log_dir $(B)/vpp_hw/logs --report_dir $(B)/vpp_hw/reports \
 	-o $@ $< 2>&1 | tee $(B)/vpp_hw.log; test $${PIPESTATUS[0]} -eq 0
 

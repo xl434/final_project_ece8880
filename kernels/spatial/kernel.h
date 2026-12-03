@@ -5,12 +5,12 @@
 //
 // TAPA dataflow:
 //   w[p] --WReader[p]--> PE[p] --> Collect --> Ctrl <--> Io (input x, per-layer params, result)
-//        24 weight ports  (8K-word URAM FIFO)  row order   |  ^
+//        12 weight ports  (8K-word URAM FIFO)  row order   |  ^
 //                                                v  |   LayerNorm, bias, GELU, residual and
 //                                    AttnKv --> 12 x AttnHead --> AttnOut     argmax inline in Ctrl
 //                     K cache (3 ports), V cache (3 ports)
 //
-// * GEMV engine: 24 PEs, one per weight port. It runs the 49 matrix-vector
+// * GEMV engine: 12 PEs, one per weight port. It runs the 49 matrix-vector
 //   products of a token in a fixed order (per layer: QKV, attention
 //   projection, FC, FC projection; then the LM head), so the weight readers
 //   never wait for data: an 8,192-word (512 KB) URAM FIFO per port lets them
@@ -47,9 +47,12 @@
 constexpr int kSpL = SPATIAL_LAYERS;     // layers computed per token
 constexpr bool kSpLm = SPATIAL_LM_HEAD;  // LM head + argmax
 
-constexpr int kSpPorts = 24;                      // weight ports = GEMV PEs
+// spatial-safe: 12 PEs (the spatial branch has 24) so the design is easier to
+// place and route: 20 AXI ports instead of 32, half the GEMV logic. At the
+// 225 MHz target one 64-byte port already saturates its HBM channel (14.4 GB/s).
+constexpr int kSpPorts = 12;                      // weight ports = GEMV PEs
 constexpr int kSpRows = 16;                       // interleaved rows per PE
-constexpr int kSpRowBlock = kSpPorts * kSpRows;   // 384: every OC is a multiple
+constexpr int kSpRowBlock = kSpPorts * kSpRows;   // 192: every OC is a multiple
 constexpr int kKvGroups = 3;                      // K (and V) cache ports
 constexpr int kGroupWords = kCWords / kKvGroups;  // 16 words = 4 heads per port
 constexpr int kMats = 4 * kSpL + (kSpLm ? 1 : 0);  // matrices per token (49)
