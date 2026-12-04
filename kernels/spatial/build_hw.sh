@@ -6,6 +6,7 @@
 #   kernels/spatial/build_hw.sh            # start (returns immediately)
 #   tail -f build/jobs/spatial_hw.out      # progress; ends with "== xclbin exit <code>"
 #   tail -1 build/jobs/mem.log             # workspace memory use (cgroup limit, not the host's)
+#   PROFILE=1 kernels/spatial/build_hw.sh  # debug build: AXI monitors on all memory ports
 #   SKIP_HLS=1 kernels/spatial/build_hw.sh # reuse build/kernels/spatial/spatial.xo (copied from
 #                                          # another machine; no TAPA needed), link only
 #
@@ -30,7 +31,7 @@ fi
 
 setsid nohup bash -c "
   export LD_LIBRARY_PATH=$ROOT/build/fakeudev\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}
-  make -C kernels/spatial $TARGETS SYNTH_JOBS=${SYNTH_JOBS:-2} KERNEL_FREQ=${KERNEL_FREQ:-225}
+  make -C kernels/spatial $TARGETS SYNTH_JOBS=${SYNTH_JOBS:-2} KERNEL_FREQ=${KERNEL_FREQ:-225} PROFILE=${PROFILE:-0}
   echo \"== xclbin exit \$? \$(date '+%F %T')\"
 " > build/jobs/spatial_hw.out 2>&1 < /dev/null &
 

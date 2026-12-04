@@ -16,7 +16,9 @@
 // --expect with any ID file.
 #include <gflags/gflags.h>
 
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <xrt/xrt_bo.h>
 #include <xrt/xrt_device.h>
@@ -34,6 +36,7 @@ DEFINE_int32(n, 32, "tokens to generate");
 DEFINE_bool(check, false, "compare generated IDs with data/output_ids.i32");
 DEFINE_string(expect, "", "int32 file of expected output IDs");
 DEFINE_bool(stream, false, "print each token as it is produced (for demo.py)");
+DEFINE_int32(timeout_ms, 10000, "board: a kernel call longer than this is reported as hung");
 
 using namespace gpt2;
 
@@ -60,7 +63,8 @@ struct Board {
   double kernel_ms = 0;  // total time in kernel calls (launch to done)
 
   Board(const std::string& xclbin, Device& d) : dev(0) {
-    krn = xrt::kernel(dev, dev.load_xclbin(xclbin), "SpatialDecode");
+    krn = xrt::kernel(dev, dev.load_xclbin(xclbin), "SpatialDecode",
+                      xrt::kernel::cu_access_mode::exclusive);  // allows register reads (hang report)
     std::vector<std::pair<void*, size_t>> host;  // in argument order
     for (auto& b : d.w) host.push_back({b.data(), b.size() * 4});
     for (auto& b : d.k) host.push_back({b.data(), b.size() * 4});
@@ -76,6 +80,48 @@ struct Board {
     }
   }
 
+  // A call that does not finish: read the debug buffer (residual stream after
+  // each layer, then ln_f; zero until written) to see how far the kernel got.
+  void report_hang(int pos) {
+    xrt::bo& dbg = bufs[kSpPorts + 2 * kKvGroups + 1];
+    std::vector<float> v((size_t)kDbgWords * 16);
+    dbg.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    dbg.read(v.data());
+    std::fprintf(stderr, "[spatial] board: kernel call at pos %d did not finish in %d ms\n", pos,
+                 FLAGS_timeout_ms);
+    const uint32_t ctrl = krn.read_register(0x00);  // ap_ctrl: start 1, done 2, idle 4, ready 8
+    std::fprintf(stderr, "  ap_ctrl = 0x%x (start %d done %d idle %d ready %d)\n", ctrl, ctrl & 1,
+                 (ctrl >> 1) & 1, (ctrl >> 2) & 1, (ctrl >> 3) & 1);
+    // buffer addresses the kernel received (64-bit args, 12-byte stride from 0x10)
+    for (int i = 0; i < (int)bufs.size(); ++i) {
+      const uint32_t off = 0x10 + 12 * i;
+      const uint64_t reg = krn.read_register(off) | ((uint64_t)krn.read_register(off + 4) << 32);
+      if (reg != bufs[i].address())
+        std::fprintf(stderr, "  arg %d: register 0x%lx != buffer 0x%lx\n", i, (unsigned long)reg,
+                     (unsigned long)bufs[i].address());
+    }
+    std::fprintf(stderr, "  cur_pos register = %u, buffer 0 at 0x%lx\n", krn.read_register(0x10 + 12 * (int)bufs.size()),
+                 (unsigned long)bufs[0].address());
+    // KV cache row pos of layer 0 (written by SpAttnKv after the QKV GEMV)
+    for (int g = 0; g < 2 * kKvGroups; ++g) {
+      xrt::bo& b = bufs[kSpPorts + g];
+      const size_t off = (size_t)pos * kGroupWords * 64;
+      std::vector<float> r(kGroupWords * 16);
+      b.sync(XCL_BO_SYNC_BO_FROM_DEVICE, r.size() * 4, off);
+      b.read(r.data(), r.size() * 4, off);
+      int nz = 0;
+      for (float f : r) nz += f != 0.0f;
+      std::fprintf(stderr, "  %s%d row %d (layer 0): %d / %zu nonzero\n", g < kKvGroups ? "k" : "v",
+                   g % kKvGroups, pos, nz, r.size());
+    }
+    for (int l = 0; l <= kKL; ++l) {
+      int nz = 0;
+      for (int i = 0; i < kCWords * 16; ++i) nz += v[(size_t)l * kCWords * 16 + i] != 0.0f;
+      std::fprintf(stderr, "  dbg %s: %d / %d nonzero\n",
+                   l < kKL ? ("layer " + std::to_string(l)).c_str() : "ln_f", nz, kCWords * 16);
+    }
+  }
+
   // x (the first kCWords words of io) down, kernel call, result word back.
   int step(const aligned_vector<float>& io, int pos) {
     xrt::bo& b = bufs[kSpPorts + 2 * kKvGroups];
@@ -84,7 +130,10 @@ struct Board {
     Timer t;
     run.set_arg(kSpPorts + 2 * kKvGroups + 2, pos);
     run.start();
-    run.wait();
+    if (run.wait(std::chrono::milliseconds(FLAGS_timeout_ms)) != ERT_CMD_STATE_COMPLETED) {
+      report_hang(pos);
+      std::exit(3);
+    }
     kernel_ms += t.ms();
     float r[16];
     b.sync(XCL_BO_SYNC_BO_FROM_DEVICE, 64, (size_t)kIoResult * 64);

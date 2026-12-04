@@ -100,15 +100,24 @@ $(B)/link_hw.ini: $(LINK_INI)
 	{ echo "[connectivity]"; grep -E '^(nk=$(TOP):|sp=$(TOP)_1\.)' $<; } > $@
 
 # Kernel clock (MHz), parallel Vivado synthesis jobs (each needs a few GB; the
-# workspace memory limit is what counts, not the host's), and runtime-optimized
-# implementation (shorter place and route, slightly lower clock quality).
+# workspace memory limit is what counts, not the host's), and implementation
+# directives. The 24-PE build failed routing on die-crossing wires (SLL demand
+# up to 200% of capacity in some columns between the U55C's three SLRs), so
+# placement spreads SLR-crossing nets (SSI_SpreadSLLs) and routing keeps its
+# default effort; opt_design is runtime-optimized to save hours.
 KERNEL_FREQ ?= 225
 SYNTH_JOBS ?= 2
-IMPL_FAST := $(foreach s,OPT_DESIGN PLACE_DESIGN ROUTE_DESIGN,--vivado.prop run.impl_1.STEPS.$(s).ARGS.DIRECTIVE=RuntimeOptimized)
+# PROFILE=1: add AXI interface monitors on every memory port plus an
+# accelerator monitor, so a hung kernel's per-port transaction counts can be
+# read on the board (xrt-smi examine -r debug-ip-status).
+PROFILE ?= 0
+PROFILE_FLAGS := $(if $(filter 1,$(PROFILE)),--profile.data all:all:all --profile.exec all:all)
+IMPL_PROPS := --vivado.prop run.impl_1.STEPS.OPT_DESIGN.ARGS.DIRECTIVE=RuntimeOptimized \
+              --vivado.prop run.impl_1.STEPS.PLACE_DESIGN.ARGS.DIRECTIVE=SSI_SpreadSLLs
 
 $(B)/$(NAME).xclbin: $(B)/$(NAME).xo $(B)/link_hw.ini
 	v++ -l -t hw --platform $(PLATFORM) --config $(B)/link_hw.ini \
-	--kernel_frequency $(KERNEL_FREQ) $(IMPL_FAST) \
+	--kernel_frequency $(KERNEL_FREQ) $(IMPL_PROPS) $(PROFILE_FLAGS) \
 	--vivado.synth.jobs $(SYNTH_JOBS) --vivado.impl.jobs 1 \
 	--temp_dir $(B)/vpp_hw --log_dir $(B)/vpp_hw/logs --report_dir $(B)/vpp_hw/reports \
 	-o $@ $< 2>&1 | tee $(B)/vpp_hw.log; test $${PIPESTATUS[0]} -eq 0
