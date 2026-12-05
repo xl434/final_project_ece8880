@@ -387,14 +387,23 @@ void SpAttnHead(tapa::istream<float_v16>& q_s, tapa::istream<float_v16>& k_s,
 }
 
 // Collects the heads' outputs (48 words per layer) for Ctrl.
+// One pipelined loop per layer, not one over all layers: in a single
+// 576-iteration pipeline the first read of layer l+1 (head 0, empty until Ctrl
+// has finished layer l) stalls the whole pipeline while the last words of
+// layer l are still in later stages, so Ctrl never gets them (RTL-only
+// deadlock; the 1-layer build has no next layer and passes). The inner loop
+// drains at the end of every layer; LOOP_FLATTEN off keeps HLS from merging
+// the two loops back into one.
 void SpAttnOut(tapa::istreams<float_v16, kKNH>& o_s, tapa::ostream<float_v16>& ao_s) {
-  for (int i = 0; i < kSpL * kCWords; ++i) {
+  for (int l = 0; l < kSpL; ++l) {
+    for (int w = 0; w < kCWords; ++w) {
 #pragma HLS PIPELINE II=1
-    const int w = i % kCWords;
-    float_v16 v;
-    for (int h = 0; h < kKNH; ++h)
-      if (h == w / kHeadWords) v = o_s[h].read();
-    ao_s.write(v);
+#pragma HLS LOOP_FLATTEN off
+      float_v16 v;
+      for (int h = 0; h < kKNH; ++h)
+        if (h == w / kHeadWords) v = o_s[h].read();
+      ao_s.write(v);
+    }
   }
 }
 
