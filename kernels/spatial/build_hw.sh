@@ -31,7 +31,7 @@ fi
 
 setsid nohup bash -c "
   export LD_LIBRARY_PATH=$ROOT/build/fakeudev\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}
-  make -C kernels/spatial $TARGETS SYNTH_JOBS=${SYNTH_JOBS:-2} KERNEL_FREQ=${KERNEL_FREQ:-225} PROFILE=${PROFILE:-0}
+  make -C kernels/spatial $TARGETS SYNTH_JOBS=${SYNTH_JOBS:-2} KERNEL_FREQ=${KERNEL_FREQ:-100} PROFILE=${PROFILE:-0}
   echo \"== xclbin exit \$? \$(date '+%F %T')\"
 " > build/jobs/spatial_hw.out 2>&1 < /dev/null &
 

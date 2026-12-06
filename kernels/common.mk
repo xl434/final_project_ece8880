@@ -105,7 +105,13 @@ $(B)/link_hw.ini: $(LINK_INI)
 # up to 200% of capacity in some columns between the U55C's three SLRs), so
 # placement spreads SLR-crossing nets (SSI_SpreadSLLs) and routing keeps its
 # default effort; opt_design is runtime-optimized to save hours.
-KERNEL_FREQ ?= 225
+# Kernel clock: --kernel_frequency alone left place and route constrained to
+# the shell's default 100 MHz (10 ns; the first board image auto-scaled to
+# 102 MHz), so a pre-placement hook ($(B)/kernel_clk.tcl) redefines the kernel
+# clock at KERNEL_FREQ after all platform constraints are loaded. 100 MHz
+# reproduces the working 12-PE board image (v1); 250 MHz failed routing
+# without a floorplan (results/board_implementation.md).
+KERNEL_FREQ ?= 100
 SYNTH_JOBS ?= 2
 # PROFILE=1: add AXI interface monitors on every memory port plus an
 # accelerator monitor, so a hung kernel's per-port transaction counts can be
@@ -115,9 +121,19 @@ PROFILE_FLAGS := $(if $(filter 1,$(PROFILE)),--profile.data all:all:all --profil
 IMPL_PROPS := --vivado.prop run.impl_1.STEPS.OPT_DESIGN.ARGS.DIRECTIVE=RuntimeOptimized \
               --vivado.prop run.impl_1.STEPS.PLACE_DESIGN.ARGS.DIRECTIVE=SSI_SpreadSLLs
 
-$(B)/$(NAME).xclbin: $(B)/$(NAME).xo $(B)/link_hw.ini
+# Regenerated on every run but only replaced when KERNEL_FREQ (or the template)
+# changed, so a new clock target relinks and an unchanged one does not.
+$(B)/kernel_clk.tcl: $(ROOT)/kernels/kernel_clk.tcl.in FORCE
+	@mkdir -p $(B)
+	@sed 's/@PERIOD_NS@/$(shell echo "scale=3; 1000/$(KERNEL_FREQ)" | bc)/' $< > $@.tmp
+	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
+
+FORCE:
+
+$(B)/$(NAME).xclbin: $(B)/$(NAME).xo $(B)/link_hw.ini $(B)/kernel_clk.tcl
 	v++ -l -t hw --platform $(PLATFORM) --config $(B)/link_hw.ini \
-	--kernel_frequency $(KERNEL_FREQ) $(IMPL_PROPS) $(PROFILE_FLAGS) \
+	--kernel_frequency $(KERNEL_FREQ) $(IMPL_PROPS) \
+	--vivado.prop run.impl_1.STEPS.PLACE_DESIGN.TCL.PRE=$(B)/kernel_clk.tcl $(PROFILE_FLAGS) \
 	--vivado.synth.jobs $(SYNTH_JOBS) --vivado.impl.jobs 1 \
 	--temp_dir $(B)/vpp_hw --log_dir $(B)/vpp_hw/logs --report_dir $(B)/vpp_hw/reports \
 	-o $@ $< 2>&1 | tee $(B)/vpp_hw.log; test $${PIPESTATUS[0]} -eq 0

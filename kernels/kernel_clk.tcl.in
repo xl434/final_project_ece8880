@@ -1,0 +1,17 @@
+# Pre-placement hook (v++ --vivado.prop run.impl_1.STEPS.PLACE_DESIGN.TCL.PRE):
+# redefine the U55C kernel clock (clock wizard MMCM output feeding
+# ulp_ucs/aclk_kernel_00) at @PERIOD_NS@ ns, so placement and routing are timed
+# for the requested kernel frequency instead of the shell's 10 ns default.
+# Vitis's auto-frequency scaling still lowers the clock afterwards if needed.
+# Errors are reported, not fatal (the build then keeps the 10 ns default).
+if {[catch {
+  set mmcm level0_i/ulp/ulp_ucs/inst/aclk_kernel_00_hierarchy/clkwiz_aclk_kernel_00/inst/CLK_CORE_DRP_I/clk_inst/mmcme4_adv_inst
+  set clkin [get_pins $mmcm/CLKIN1]
+  set clkout [get_pins $mmcm/CLKOUT0]
+  set old [get_clocks -of_objects $clkout]
+  set in_ps [expr {round([get_property PERIOD [get_clocks -of_objects $clkin]] * 1000)}]
+  set out_ps [expr {round(@PERIOD_NS@ * 1000)}]
+  puts "kernel_clk.tcl: [get_property NAME $old] was [get_property PERIOD $old] ns; CLKIN1 $in_ps ps -> target $out_ps ps"
+  create_generated_clock -name [get_property NAME $old] -source $clkin -multiply_by $in_ps -divide_by $out_ps $clkout
+  puts "kernel_clk.tcl: now [get_property PERIOD [get_clocks -of_objects $clkout]] ns"
+} err]} { puts "CRITICAL WARNING: kernel_clk.tcl failed: $err" }
