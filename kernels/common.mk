@@ -59,6 +59,7 @@ $(B)/$(NAME).xo: kernel.cpp $(HDRS) Makefile
 	--platform $(PLATFORM) \
 	--clock-period $(CLOCK_PERIOD) \
 	$(foreach d,$(KERNEL_DEFS),-c $(d)) \
+	$(if $(HLS_CONFIGS),--other-hls-configs "$(HLS_CONFIGS)") \
 	-f $< \
 	-o $@ 2>&1 | tee $(B)/hls.log; test $${PIPESTATUS[0]} -eq 0
 
@@ -112,20 +113,33 @@ $(B)/link_hw.ini: $(LINK_INI)
 # reproduces the working 12-PE board image (v1); 250 MHz failed routing
 # without a floorplan (results/board_implementation.md).
 KERNEL_FREQ ?= 100
+# Optional pre-placement die assignment script (e.g. kernels/spatial/floorplan.tcl),
+# sourced by the clock hook; empty = Vivado places freely.
+FLOORPLAN_TCL ?=
 SYNTH_JOBS ?= 2
 # PROFILE=1: add AXI interface monitors on every memory port plus an
 # accelerator monitor, so a hung kernel's per-port transaction counts can be
 # read on the board (xrt-smi examine -r debug-ip-status).
 PROFILE ?= 0
 PROFILE_FLAGS := $(if $(filter 1,$(PROFILE)),--profile.data all:all:all --profile.exec all:all)
+# PHYS_OPT=1: replicate high-fanout drivers after placement and run a
+# post-route optimization pass. The floorplanned build's critical paths were
+# pipeline enables inside SpAttnHead fanning out to thousands of registers.
+PHYS_OPT ?= 0
+PHYS_OPT_PROPS := $(if $(filter 1,$(PHYS_OPT)),\
+  --vivado.prop run.impl_1.STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE=AggressiveFanoutOpt \
+  --vivado.prop run.impl_1.STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED=true \
+  --vivado.prop run.impl_1.STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE=AggressiveExplore)
 IMPL_PROPS := --vivado.prop run.impl_1.STEPS.OPT_DESIGN.ARGS.DIRECTIVE=RuntimeOptimized \
-              --vivado.prop run.impl_1.STEPS.PLACE_DESIGN.ARGS.DIRECTIVE=SSI_SpreadSLLs
+              --vivado.prop run.impl_1.STEPS.PLACE_DESIGN.ARGS.DIRECTIVE=SSI_SpreadSLLs \
+              $(PHYS_OPT_PROPS)
 
 # Regenerated on every run but only replaced when KERNEL_FREQ (or the template)
 # changed, so a new clock target relinks and an unchanged one does not.
 $(B)/kernel_clk.tcl: $(ROOT)/kernels/kernel_clk.tcl.in FORCE
 	@mkdir -p $(B)
-	@sed 's/@PERIOD_NS@/$(shell echo "scale=3; 1000/$(KERNEL_FREQ)" | bc)/' $< > $@.tmp
+	@sed -e 's/@PERIOD_NS@/$(shell echo "scale=3; 1000/$(KERNEL_FREQ)" | bc)/' \
+	     -e 's|@FLOORPLAN_SOURCE@|$(if $(FLOORPLAN_TCL),source $(FLOORPLAN_TCL))|' $< > $@.tmp
 	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
 
 FORCE:

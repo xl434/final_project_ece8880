@@ -95,6 +95,25 @@ void SpCollect(tapa::istreams<float, kSpPorts>& y_s, tapa::ostream<float>& yo_s)
   }
 }
 
+// Copies each GEMV input vector from Ctrl to all PEs. Ctrl is on another die,
+// so only this one stream crosses the die boundary (not 12), and the 12-way
+// fan-out happens next to the PEs. One pipelined loop per matrix (not one over
+// all matrices): the next matrix's input only arrives after the PEs have
+// finished this one, so a single long pipeline would stall with this matrix's
+// last words still inside (same deadlock as SpAttnOut, see there).
+void SpBcast(tapa::istream<float_v16>& xb_s, tapa::ostreams<float_v16, kSpPorts>& x_s) {
+  for (int m = 0; m < kMats; ++m) {
+    const int cw = mat_c(m) / kVec;
+    for (int i = 0; i < cw; ++i) {
+#pragma HLS PIPELINE II=1
+#pragma HLS LOOP_FLATTEN off
+#pragma HLS LOOP_TRIPCOUNT min=kCWords max=kMaxCWords avg=kCWords
+      const float_v16 v = xb_s.read();
+      for (int p = 0; p < kSpPorts; ++p) x_s[p].write(v);
+    }
+  }
+}
+
 // ---------------------------------------------------------------- Ctrl
 // Each GEMV pass (broadcast the input vector, then receive the outputs) is one
 // pipelined loop with a non-blocking receive. Two pitfalls, both RTL-only
@@ -167,11 +186,12 @@ static void copy_words(const float_v16 src[kCWords], float_v16 dst[kCWords]) {
 
 enum RecvMode { kBias = 0, kBiasResidual = 1, kBiasGelu = 2 };
 
-// One GEMV pass: sends the nx-word input vector xin to every PE, then
+// One GEMV pass: sends the nx-word input vector xin to the PEs (one stream to
+// SpBcast, which copies it to every PE on the PEs' die), then
 // receives the n outputs (row order), adds the bias and, depending on mode,
 // the residual (x) or GELU, and packs them into words of out. out must not be
 // x or xin: an in-place update makes HLS serialize the loop (II = 6).
-static void gemv(tapa::ostreams<float_v16, kSpPorts>& x_s, const float_v16* xin, int nx,
+static void gemv(tapa::ostream<float_v16>& xb_s, const float_v16* xin, int nx,
                  tapa::istream<float>& yo_s, const float_v16* bias, const float_v16* x,
                  float_v16* out, int n, int mode) {
 #pragma HLS INLINE
@@ -183,8 +203,7 @@ static void gemv(tapa::ostreams<float_v16, kSpPorts>& x_s, const float_v16* xin,
 #pragma HLS LOOP_TRIPCOUNT min=kCWords+kKC max=kCWords+kKC4 avg=kCWords+kKC4
     float y;
     if (i < nx) {
-      const float_v16 v = xin[i];
-      for (int p = 0; p < kSpPorts; ++p) x_s[p].write(v);
+      xb_s.write(xin[i]);
       ++i;
     } else if (yo_s.try_read(y)) {
       const int wd = j / kVec, ln = j % kVec;
@@ -204,7 +223,7 @@ static void gemv(tapa::ostreams<float_v16, kSpPorts>& x_s, const float_v16* xin,
 // Runs the layer sequence: LayerNorm, bias, GELU and residual adds between the
 // GEMV engine and attention, then ln_f, the LM-head pass and the argmax.
 void SpCtrl(tapa::istream<float_v16>& in_s, tapa::ostream<float_v16>& res_s,
-            tapa::ostreams<float_v16, kSpPorts>& x_s, tapa::istream<float>& yo_s,
+            tapa::ostream<float_v16>& xb_s, tapa::istream<float>& yo_s,
             tapa::ostream<float_v16>& qkv_s, tapa::istream<float_v16>& ao_s,
             tapa::mmap<float_v16> dbg) {
   float_v16 x[kCWords], xn[kCWords], g[kCWords], b[kCWords], xin[kCWords], hid[kMaxCWords],
@@ -216,7 +235,7 @@ void SpCtrl(tapa::istream<float_v16>& in_s, tapa::ostream<float_v16>& res_s,
     read_words(in_s, b, kCWords);
     layernorm(x, g, b, xin);
     read_words(in_s, bias, 3 * kCWords);
-    gemv(x_s, xin, kCWords, yo_s, bias, x, hid, 3 * kKC, kBias);
+    gemv(xb_s, xin, kCWords, yo_s, bias, x, hid, 3 * kKC, kBias);
     for (int i = 0; i < 3 * kCWords; ++i) {
 #pragma HLS PIPELINE II=1
       qkv_s.write(hid[i]);
@@ -224,16 +243,16 @@ void SpCtrl(tapa::istream<float_v16>& in_s, tapa::ostream<float_v16>& res_s,
     // attention projection + residual
     read_words(in_s, bias, kCWords);
     read_words(ao_s, xin, kCWords);
-    gemv(x_s, xin, kCWords, yo_s, bias, x, xn, kKC, kBiasResidual);
+    gemv(xb_s, xin, kCWords, yo_s, bias, x, xn, kKC, kBiasResidual);
     copy_words(xn, x);
     // ln2 -> FC -> GELU -> FC projection + residual
     read_words(in_s, g, kCWords);
     read_words(in_s, b, kCWords);
     layernorm(x, g, b, xin);
     read_words(in_s, bias, kMaxCWords);
-    gemv(x_s, xin, kCWords, yo_s, bias, x, hid, kKC4, kBiasGelu);
+    gemv(xb_s, xin, kCWords, yo_s, bias, x, hid, kKC4, kBiasGelu);
     read_words(in_s, bias, kCWords);
-    gemv(x_s, hid, kMaxCWords, yo_s, bias, x, xn, kKC, kBiasResidual);
+    gemv(xb_s, hid, kMaxCWords, yo_s, bias, x, xn, kKC, kBiasResidual);
     copy_words(xn, x);
     for (int i = 0; i < kCWords; ++i) {
 #pragma HLS PIPELINE II=1
@@ -259,8 +278,7 @@ void SpCtrl(tapa::istream<float_v16>& in_s, tapa::ostream<float_v16>& res_s,
 #pragma HLS PIPELINE II=1
       float v;
       if (i < kCWords) {
-        const float_v16 xv = xin[i];
-        for (int p = 0; p < kSpPorts; ++p) x_s[p].write(xv);
+        xb_s.write(xin[i]);
         ++i;
       } else if (yo_s.try_read(v)) {
         if (j < kKV && v > best) {
@@ -279,15 +297,17 @@ void SpCtrl(tapa::istream<float_v16>& in_s, tapa::ostream<float_v16>& res_s,
 
 // ---------------------------------------------------------------- attention
 
-// Per layer: routes q to the heads, appends the new k, v row to the cache,
-// then streams rows 0..cur_pos to the heads, one word from each of the 3 K
-// and 3 V ports per cycle (16 cycles per row).
+// Per layer: sends q to the heads' groups, appends the new k, v row to the
+// cache, then streams rows 0..cur_pos, one word from each of the 3 K and 3 V
+// ports per cycle (16 cycles per row). Output is per KV group (heads 4g..4g+3):
+// kg_s[g] carries the group's 16 q words, then its k words; vg_s[g] its v
+// words. SpKvDist fans them out to the 4 heads next to them, so 6 streams
+// leave this task instead of 36.
 void SpAttnKv(tapa::istream<float_v16>& qkv_s, tapa::mmap<float_v16> kc0,
               tapa::mmap<float_v16> kc1, tapa::mmap<float_v16> kc2,
               tapa::mmap<float_v16> vc0, tapa::mmap<float_v16> vc1,
-              tapa::mmap<float_v16> vc2, tapa::ostreams<float_v16, kKNH>& q_s,
-              tapa::ostreams<float_v16, kKNH>& k_s, tapa::ostreams<float_v16, kKNH>& v_s,
-              int cur_pos) {
+              tapa::mmap<float_v16> vc2, tapa::ostreams<float_v16, kKvGroups>& kg_s,
+              tapa::ostreams<float_v16, kKvGroups>& vg_s, int cur_pos) {
   float_v16 kn[kCWords], vn[kCWords];
   for (int l = 0; l < kSpL; ++l) {
     const int lb = l * kKMaxT * kGroupWords;
@@ -295,8 +315,8 @@ void SpAttnKv(tapa::istream<float_v16>& qkv_s, tapa::mmap<float_v16> kc0,
 #pragma HLS PIPELINE II=1
       const float_v16 v = qkv_s.read();
       if (w < kCWords) {
-        for (int h = 0; h < kKNH; ++h)
-          if (h == w / kHeadWords) q_s[h].write(v);
+        for (int gq = 0; gq < kKvGroups; ++gq)
+          if (gq == w / kGroupWords) kg_s[gq].write(v);
       } else if (w < 2 * kCWords) {
         kn[w - kCWords] = v;
       } else {
@@ -331,14 +351,56 @@ void SpAttnKv(tapa::istream<float_v16>& qkv_s, tapa::mmap<float_v16> kc0,
           v[gq] = vn[gq * kGroupWords + wi];
         }
       }
-      // word wi of group gq belongs to head 4 * gq + wi / 4
-      for (int gq = 0; gq < kKvGroups; ++gq)
-        for (int hh = 0; hh < kGroupWords / kHeadWords; ++hh)
-          if (hh == wi / kHeadWords) {
-            k_s[gq * (kGroupWords / kHeadWords) + hh].write(k[gq]);
-            v_s[gq * (kGroupWords / kHeadWords) + hh].write(v[gq]);
-          }
+      for (int gq = 0; gq < kKvGroups; ++gq) {
+        kg_s[gq].write(k[gq]);
+        vg_s[gq].write(v[gq]);
+      }
       wi = (wi == kGroupWords - 1) ? 0 : wi + 1;
+    }
+  }
+}
+
+// One KV group (4 heads): word wi of the group's q, k and v streams belongs to
+// head wi / 4. Per layer one pipelined loop (16 q words, then the rows), so it
+// drains before the next layer's q, which depends on this layer's outputs.
+constexpr int kGroupHeads = kGroupWords / kHeadWords;  // 4
+void SpKvDist(tapa::istream<float_v16>& kg_s, tapa::istream<float_v16>& vg_s,
+              tapa::ostreams<float_v16, kGroupHeads>& q_s,
+              tapa::ostreams<float_v16, kGroupHeads>& k_s,
+              tapa::ostreams<float_v16, kGroupHeads>& v_s, int cur_pos) {
+  for (int l = 0; l < kSpL; ++l) {
+    const int n = kGroupWords + (cur_pos + 1) * kGroupWords;
+    for (int i = 0; i < n; ++i) {
+#pragma HLS PIPELINE II=1
+#pragma HLS LOOP_FLATTEN off
+#pragma HLS LOOP_TRIPCOUNT min=2*kGroupWords max=(kKMaxT+1)*kGroupWords avg=(kKMaxT+1)*kGroupWords
+      const int hh = (i % kGroupWords) / kHeadWords;
+      const float_v16 kq = kg_s.read();
+      if (i < kGroupWords) {
+        for (int h = 0; h < kGroupHeads; ++h)
+          if (h == hh) q_s[h].write(kq);
+      } else {
+        const float_v16 vv = vg_s.read();
+        for (int h = 0; h < kGroupHeads; ++h)
+          if (h == hh) {
+            k_s[h].write(kq);
+            v_s[h].write(vv);
+          }
+      }
+    }
+  }
+}
+
+// One KV group: collects its 4 heads' outputs (16 words per layer) for SpAttnOut.
+void SpOGather(tapa::istreams<float_v16, kGroupHeads>& o_s, tapa::ostream<float_v16>& og_s) {
+  for (int l = 0; l < kSpL; ++l) {
+    for (int w = 0; w < kGroupWords; ++w) {
+#pragma HLS PIPELINE II=1
+#pragma HLS LOOP_FLATTEN off
+      float_v16 v;
+      for (int h = 0; h < kGroupHeads; ++h)
+        if (h == w / kHeadWords) v = o_s[h].read();
+      og_s.write(v);
     }
   }
 }
@@ -386,7 +448,7 @@ void SpAttnHead(tapa::istream<float_v16>& q_s, tapa::istream<float_v16>& k_s,
   }
 }
 
-// Collects the heads' outputs (48 words per layer) for Ctrl.
+// Collects the attention output (48 words per layer, 16 per KV group) for Ctrl.
 // One pipelined loop per layer, not one over all layers: in a single
 // 576-iteration pipeline the first read of layer l+1 (head 0, empty until Ctrl
 // has finished layer l) stalls the whole pipeline while the last words of
@@ -394,14 +456,14 @@ void SpAttnHead(tapa::istream<float_v16>& q_s, tapa::istream<float_v16>& k_s,
 // deadlock; the 1-layer build has no next layer and passes). The inner loop
 // drains at the end of every layer; LOOP_FLATTEN off keeps HLS from merging
 // the two loops back into one.
-void SpAttnOut(tapa::istreams<float_v16, kKNH>& o_s, tapa::ostream<float_v16>& ao_s) {
+void SpAttnOut(tapa::istreams<float_v16, kKvGroups>& og_s, tapa::ostream<float_v16>& ao_s) {
   for (int l = 0; l < kSpL; ++l) {
     for (int w = 0; w < kCWords; ++w) {
 #pragma HLS PIPELINE II=1
 #pragma HLS LOOP_FLATTEN off
       float_v16 v;
-      for (int h = 0; h < kKNH; ++h)
-        if (h == w / kHeadWords) v = o_s[h].read();
+      for (int gq = 0; gq < kKvGroups; ++gq)
+        if (gq == w / kGroupWords) v = og_s[gq].read();
       ao_s.write(v);
     }
   }
@@ -419,6 +481,7 @@ void SpatialDecode(tapa::mmaps<float_v16, kSpPorts> w, tapa::mmap<float_v16> kc0
   // Weight prefetch: 8,192-word streams. TAPA builds FIFOs this deep and wide
   // from URAM, so the readers keep reading HBM while the PEs wait on attention.
   tapa::streams<float_v16, kSpPorts, kSpPrefetch> w_s("w_s");
+  tapa::stream<float_v16, 8> xb_s("xb_s");
   tapa::streams<float_v16, kSpPorts, 4> x_s("x_s");
   tapa::streams<float, kSpPorts, 2 * kSpRows> y_s("y_s");
   tapa::stream<float, 64> yo_s("yo_s");
@@ -428,13 +491,19 @@ void SpatialDecode(tapa::mmaps<float_v16, kSpPorts> w, tapa::mmap<float_v16> kc0
   tapa::streams<float_v16, kKNH, 2 * kHeadWords> k_s("k_s");
   tapa::streams<float_v16, kKNH, 2 * kHeadWords> v_s("v_s");
   tapa::streams<float_v16, kKNH, kHeadWords> o_s("o_s");
+  tapa::streams<float_v16, kKvGroups, 2 * kGroupWords> kg_s("kg_s");
+  tapa::streams<float_v16, kKvGroups, 2 * kGroupWords> vg_s("vg_s");
+  tapa::streams<float_v16, kKvGroups, kGroupWords> og_s("og_s");
   tapa::task()
       .invoke(SpIo, io, in_s, res_s)
-      .invoke(SpCtrl, in_s, res_s, x_s, yo_s, qkv_s, ao_s, dbg)
+      .invoke(SpCtrl, in_s, res_s, xb_s, yo_s, qkv_s, ao_s, dbg)
+      .invoke(SpBcast, xb_s, x_s)
       .invoke<tapa::join, kSpPorts>(SpWReader, w, w_s)
       .invoke<tapa::join, kSpPorts>(SpPE, x_s, w_s, y_s)
       .invoke(SpCollect, y_s, yo_s)
-      .invoke(SpAttnKv, qkv_s, kc0, kc1, kc2, vc0, vc1, vc2, q_s, k_s, v_s, cur_pos)
+      .invoke(SpAttnKv, qkv_s, kc0, kc1, kc2, vc0, vc1, vc2, kg_s, vg_s, cur_pos)
+      .invoke<tapa::join, kKvGroups>(SpKvDist, kg_s, vg_s, q_s, k_s, v_s, cur_pos)
       .invoke<tapa::join, kKNH>(SpAttnHead, q_s, k_s, v_s, o_s, cur_pos)
-      .invoke(SpAttnOut, o_s, ao_s);
+      .invoke<tapa::join, kKvGroups>(SpOGather, o_s, og_s)
+      .invoke(SpAttnOut, og_s, ao_s);
 }

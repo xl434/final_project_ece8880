@@ -15,3 +15,6 @@ if {[catch {
   create_generated_clock -name [get_property NAME $old] -source $clkin -multiply_by $in_ps -divide_by $out_ps $clkout
   puts "kernel_clk.tcl: now [get_property PERIOD [get_clocks -of_objects $clkout]] ns"
 } err]} { puts "CRITICAL WARNING: kernel_clk.tcl failed: $err" }
+
+# Optional die assignment (make FLOORPLAN_TCL=<file>); empty when not used.
+@FLOORPLAN_SOURCE@
