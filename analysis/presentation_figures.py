@@ -79,19 +79,20 @@ def resources_by_task():
 
 def cpu_vs_board():
     # measured: CPU 8 threads at context 128 (PROGRESS_REPORT.md); board run, context <= 37
-    fig, ax = plt.subplots(figsize=(6, 3.4), facecolor=SURF)
+    fig, ax = plt.subplots(figsize=(7, 3.6), facecolor=SURF)
     style(ax)
     ax.grid(False, axis="x")
-    names = ["CPU, 4 cores / 8 threads", "U55C spatial kernel"]
-    vals = [52.7, 143.8]
-    bars = ax.bar(names, vals, width=0.5, color=[MUTED, BLUE], zorder=3)
+    names = ["CPU\n4 cores / 8 threads", "U55C v1\n102 MHz", "U55C v4 (floorplan)\n196.5 MHz"]
+    vals = [52.7, 143.8, 275.9]
+    bars = ax.bar(names, vals, width=0.55, color=[MUTED, LIGHT[BLUE], BLUE], edgecolor=[MUTED, BLUE, BLUE], zorder=3)
     for b, v in zip(bars, vals):
-        ax.text(b.get_x() + b.get_width() / 2, v + 3, f"{v:.1f}", ha="center", fontsize=11, color=INK, weight="bold")
-    ax.text(1, 143.8 / 2, "2.7x", ha="center", va="center", fontsize=14, color="white", weight="bold")
+        ax.text(b.get_x() + b.get_width() / 2, v + 5, f"{v:.1f}", ha="center", fontsize=11, color=INK, weight="bold")
+    ax.text(1, 143.8 / 2, "2.7x", ha="center", va="center", fontsize=13, color=INK, weight="bold")
+    ax.text(2, 275.9 / 2, "5.2x", ha="center", va="center", fontsize=14, color="white", weight="bold")
     ax.set_ylabel("tokens/s (measured)", color=INK, fontsize=9)
-    ax.set_ylim(0, 170)
-    title(fig, "On the board: 143.8 tokens/s, 2.7x the CPU",
-          "GPT-2 124M, FP32, greedy decode; 32/32 tokens match the reference")
+    ax.set_ylim(0, 320)
+    title(fig, "On the board: 275.9 tokens/s, 5.2x the CPU",
+          "GPT-2 124M, FP32, greedy decode; 32/32 tokens match the reference on both images")
     fig.subplots_adjust(left=0.13, right=0.97, top=0.8, bottom=0.12)
     save(fig, "pres_cpu_vs_board.png")
 
@@ -99,13 +100,13 @@ def cpu_vs_board():
 def expected_vs_actual():
     # plan: results/design_comparison.csv (spatial_prefetch, context 128); 12-PE values from the
     # RTL cosim cycle model (~726k cycles/token at context 128); measured: board run
-    fig, ax = plt.subplots(figsize=(8.5, 3.8), facecolor=SURF)
+    fig, ax = plt.subplots(figsize=(10, 4.0), facecolor=SURF)
     style(ax)
     ax.grid(False, axis="x")
     labels = ["plan\n24 PEs, 300 MHz\n(estimate)", "12 PEs\n300 MHz\n(estimate)", "12 PEs\n102 MHz\n(cycle model)",
-              "on the board\n102 MHz\n(measured)"]
-    vals = [692, 413, 140, 143.8]
-    kinds = ["estimate", "estimate", "model", "measured"]
+              "v1 board\n102 MHz\n(measured)", "12 PEs\n196.5 MHz\n(cycle model)", "v4 board\n196.5 MHz\n(measured)"]
+    vals = [692, 413, 140, 143.8, 270, 275.9]
+    kinds = ["estimate", "estimate", "model", "measured", "model", "measured"]
     for i, (v, k) in enumerate(zip(vals, kinds)):
         if k == "measured":
             ax.bar(i, v, width=0.55, color=BLUE, zorder=3)
@@ -117,9 +118,12 @@ def expected_vs_actual():
         ax.annotate("", xy=(i + 0.36, vals[int(i + 0.5)] + 60), xytext=(i - 0.36, vals[int(i - 0.5)] + 60),
                     arrowprops=dict(arrowstyle="->", color=RED, lw=1.5))
         ax.text(i, max(vals[int(i - 0.5)], vals[int(i + 0.5)]) + 90, txt, ha="center", fontsize=8.5, color=RED)
+    ax.annotate("", xy=(3.64, 330), xytext=(3.36, 200), arrowprops=dict(arrowstyle="->", color=GREEN, lw=1.5))
+    ax.text(3.5, 370, "floorplan + relays:\n102 -> 196.5 MHz", ha="center", fontsize=8.5, color=GREEN)
+    ax.axvline(3.5, color=GRID, linewidth=1, zorder=1)
     ax.axhline(909, color=INK2, linestyle="--", linewidth=1, zorder=2)
-    ax.text(3.35, 925, "HBM bound 909", ha="right", fontsize=8, color=INK2)
-    ax.set_xticks(range(4), labels, fontsize=9)
+    ax.text(5.35, 925, "HBM bound 909", ha="right", fontsize=8, color=INK2)
+    ax.set_xticks(range(6), labels, fontsize=8.5)
     ax.set_ylim(0, 1000)
     ax.set_ylabel("tokens/s", color=INK, fontsize=9)
     title(fig, "Expected vs actual: the model holds, the losses are physical",
@@ -132,24 +136,25 @@ def slr_utilization():
     # CLB use per SLR: v1 impl_1_slr_util_routed.rpt; v2/v3 slr_util_placed.rpt
     builds = [("v1: 12 PEs, 100 MHz target (on the board)", [84.3, 94.5, 47.0], MUTED),
               ("v2: 250 MHz, no floorplan (routing failed)", [79.0, 97.9, 58.3], RED),
-              ("v3: floorplan, 200 MHz (routed)", [77.8, 88.7, 85.4], GREEN)]
+              ("v3: floorplan, 200 MHz (routed, ~105 MHz)", [77.8, 88.7, 85.4], YELLOW),
+              ("v4: floorplan + relays, 200 MHz (196.5 MHz, on the board)", [75.2, 84.0, 87.6], GREEN)]
     fig, ax = plt.subplots(figsize=(8.5, 3.8), facecolor=SURF)
     style(ax)
     ax.grid(False, axis="x")
-    w = 0.26
+    w = 0.2
     for bi, (name, vals, col) in enumerate(builds):
-        xs = [i + (bi - 1) * w for i in range(3)]
+        xs = [i + (bi - 1.5) * w for i in range(3)]
         ax.bar(xs, vals, width=w - 0.03, color=col, label=name, zorder=3)
         for x, v in zip(xs, vals):
             ax.text(x, v + 1.2, f"{v:.0f}", ha="center", fontsize=8, color=INK)
     ax.set_xticks(range(3), ["SLR0 (HBM side)", "SLR1 (middle)", "SLR2"], fontsize=9)
     ax.set_ylim(0, 112)
     ax.set_ylabel("CLB slices used (%)", color=INK, fontsize=9)
-    leg = ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=1, fontsize=8, frameon=False)
+    leg = ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=2, fontsize=8, frameon=False)
     for t in leg.get_texts():
         t.set_color(INK)
     title(fig, "Floorplanning spreads the load off the middle die",
-          "without a floorplan the placer fills SLR1 to 98% and routing fails")
+          "without a floorplan the placer fills SLR1 to 98% and routing fails; v4 keeps every die at or below 88%")
     fig.subplots_adjust(left=0.09, right=0.98, top=0.82, bottom=0.33)
     save(fig, "pres_slr_utilization.png")
 
@@ -157,8 +162,9 @@ def slr_utilization():
 def critical_path():
     # worst kernel paths: v1 routed timing summary; v3 after the route fix (timing_after.rpt)
     paths = [("v1 worst path\nFIFO full flag -> 512 storage enables", 0.405, 8.796),
-             ("v3 worst path\nhead pipeline enable -> 2,048 register enables", 0.117, 9.175)]
-    fig, ax = plt.subplots(figsize=(8.5, 3.0), facecolor=SURF)
+             ("v3 worst path\nhead pipeline enable -> 2,048 register enables", 0.117, 9.175),
+             ("v4 worst path (relays + fanout opt)\nSpAttnKv AXI full flag -> enables", 0.330, 4.541)]
+    fig, ax = plt.subplots(figsize=(8.5, 3.6), facecolor=SURF)
     style(ax)
     ax.grid(True, axis="x", color=GRID)
     ax.grid(False, axis="y")
@@ -169,17 +175,18 @@ def critical_path():
                 fontsize=9, color=INK)
     for p, lab in [(5.0, "200 MHz"), (3.33, "300 MHz")]:
         ax.axvline(p, color=INK2, linestyle="--", linewidth=1, zorder=4)
-        ax.text(p, 1.42, lab, ha="center", fontsize=8, color=INK2,
+        ax.text(p, 2.42, lab, ha="center", fontsize=8, color=INK2,
                 bbox=dict(facecolor=SURF, edgecolor="none", pad=1), zorder=5)
-    ax.set_yticks([0, 1], [p[0] for p in paths], fontsize=8.5)
+    ax.set_yticks(range(len(paths)), [p[0] for p in paths], fontsize=8.5)
     ax.set_xlim(0, 13.5)
-    ax.set_ylim(-0.5, 1.6)
+    ax.set_ylim(-0.5, 2.6)
     ax.set_xlabel("path delay (ns)", color=INK, fontsize=9)
     leg = ax.legend([Rectangle((0, 0), 1, 1, color=ORANGE), Rectangle((0, 0), 1, 1, color=BLUE)],
-                    ["logic", "wire"], loc="center right", fontsize=8, frameon=False)
+                    ["logic", "wire"], loc="upper right", fontsize=8, frameon=False)
     for t in leg.get_texts():
         t.set_color(INK)
-    title(fig, "The clock is limited by wires, not logic", "one signal fanning out to thousands of registers")
+    title(fig, "The clock is limited by wires, not logic",
+          "one control signal fanning out to thousands of registers; v4 halves the wire")
     fig.subplots_adjust(left=0.36, right=0.98, top=0.8, bottom=0.17)
     save(fig, "pres_critical_path.png")
 
