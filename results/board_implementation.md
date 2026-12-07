@@ -170,9 +170,82 @@ explicitly; higher values are for floorplanned builds. Logs of the failed run:
 `build/kernels/spatial/vpp_hw_v2_250mhz_failed/` and
 `build/jobs/spatial_hw_v2_250mhz_failed.out`.
 
+## 7. Floorplan (v3) and relays (v4): 196.5 MHz, 275.9 tokens/s
+
+Branch `spatial-floorplan`. Both builds target 200 MHz (`KERNEL_FREQ=200`)
+and use the same task-to-die assignment, `kernels/spatial/floorplan.tcl`
+(Vivado pblocks, applied by the clock hook via `FLOORPLAN_TCL`):
+
+- SLR0 (next to HBM): the 12 weight readers, their URAM FIFOs, the 12 PEs,
+  Io, Collect (and SpBcast in v4);
+- SLR1: Ctrl, SpAttnKv, SpAttnOut and heads 0-3;
+- SLR2: heads 4-11.
+
+TAPA's own floorplan flow (`--run-add-pipeline`) needs the RapidStream
+optimizer/exporter, which we do not have, so pipeline registers on die
+crossings were not inserted automatically.
+
+**v3: floorplan only, no code change.** Placement reached ~180 MHz
+(worst slack -0.54 ns at 5 ns), routing ended with 11 overlaps (fixed by
+rerunning `route_design` on the checkpoint), and the routed clock fell to
+~105 MHz (worst slack -4.2 ns). CLB use per SLR was balanced (78 / 89 / 85%).
+The worst paths were inside every attention head: one pipeline enable
+driving ~2,000 register enables, 9.3 ns of which 99% wire. Floorplanning fixed
+where things are, but not how far one control signal has to travel.
+
+**v4: v3 plus fewer die crossings and fanout optimization.**
+
+1. *SpBcast*: Ctrl writes the input vector once; a relay task in SLR0 copies
+   it to the 12 PEs. One 512-bit stream crosses SLR1 -> SLR0 instead of 12.
+2. *SpKvDist x3 / SpOGather x3*: SpAttnKv sends one q/k and one v stream per
+   KV group (4 heads) instead of 3 streams per head; a distributor next to
+   each group feeds its 4 heads, and a gatherer merges their outputs. 36 + 12
+   head streams become 6 + 3 group streams.
+3. *Implementation options* (`PHYS_OPT=1`): `phys_opt_design
+   -directive AggressiveFanoutOpt` and post-route `phys_opt_design`, which
+   replicate or buffer high-fanout enables.
+
+Each new task loops once per layer (`LOOP_FLATTEN off`), the rule from
+section 2. Verified by software simulation (81/81) and a 2-layer RTL
+co-simulation (5/5).
+
+| | v1 | v3 (floorplan) | **v4 (floorplan + relays)** |
+|---|---|---|---|
+| Clock target during implementation | 100 MHz | 200 MHz | 200 MHz |
+| Routing | clean | 11 overlaps, fixed by hand | **clean (0 overlaps)** |
+| Worst kernel slack | -0.02 ns @ 10 ns | -4.2 ns @ 5 ns | **-0.089 ns @ 5 ns** |
+| Final kernel clock | 102 MHz | ~105 MHz (estimate) | **196.5 MHz** |
+| CLB use per SLR (0 / 1 / 2) | 84 / 94 / 47% | 78 / 89 / 85% | 75 / 84 / 88% |
+| SLLs used, SLR1-0 / SLR2-1 | 41 / 60% | 64 / 52% | 64 / 36% |
+| Worst path | FIFO flag, 9.2 ns, 96% wire | head enable, 9.3 ns, 99% wire | SpAttnKv AXI flag -> enables, 4.9 ns, 93% wire |
+
+(Sources: `build/kernels/spatial/vpp_hw/reports/link/imp/` in the floorplan
+worktree: `impl_1_slr_util_routed.rpt`,
+`impl_1_hw_bb_locked_timing_summary_postroute_physopted.rpt`; the final clock
+is Vitis's auto-scaled value in `vpp_hw/logs/link/`. v3 values from its
+placed reports and the route-fix run in `build/fix_route/`.)
+
+**On the board** (`build/bin/spatial_main --bitstream=build/kernels/spatial/spatial_v4_196mhz.xclbin --check`):
+
+- **275.9 tokens/s** generation (31 tokens in 112.4 ms, 5-token prompt),
+  **3.58 ms per kernel call**; 32/32 token IDs match the golden output.
+- 200-token runs: 268-270 tokens/s (longer contexts, more attention work).
+- That is **1.92x v1** (143.8) for a 1.93x clock ratio (196.5 / 102), so the
+  PEs stay as busy as before (~92%): the design is still compute-bound and
+  scales with the clock, as the cycle model predicts.
+- Against the CPU baseline (52.7 tokens/s): **5.2x**.
+
+The new worst path is again a control fanout, now in SpAttnKv (an AXI write
+FIFO's full flag gating the pipeline enables), but 4.9 ns instead of 9.2 ns.
+Next steps from here: pipeline the KV-cache write or split SpAttnKv per KV
+group (toward ~250 MHz); more PEs (the 24-PE design failed on die-crossing
+wires, not on logic) would need the same relay treatment for the weight and
+output streams.
+
 ## Reproducing
 
 ```
+FLOORPLAN_TCL=$PWD/kernels/spatial/floorplan.tcl KERNEL_FREQ=200 PHYS_OPT=1 kernels/spatial/build_hw.sh   # v4, ~10.5 h
 kernels/spatial/build_hw.sh                       # HLS + hardware build (detached), ~6-9 h, 100 MHz (v1)
 KERNEL_FREQ=200 SKIP_HLS=1 kernels/spatial/build_hw.sh   # relink an existing .xo at another clock target
 make -C src/spatial                                # host program
